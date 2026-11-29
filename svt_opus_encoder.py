@@ -19,7 +19,8 @@
 # Font attachments: only those referenced by remaining ASS/SSA (skip with --nofontsclean / -nfc).
 # Matching ignores case, spaces, hyphens, and underscores, and one leading @. Every face
 # in a .ttf/.otf/.ttc is checked, including variable-font instances. A font that cannot
-# be read is kept. Byte-identical font attachments are kept once.
+# be read is kept. Byte-identical font attachments are kept once. Kept attachments are
+# copied straight from the source by ID (names, MIME types, descriptions, and UIDs stay).
 # Encode log lines FONT_CLEAN kept/dropped/missing use the font's full name, not the attachment filename.
 # Non-font attachments are always kept.
 
@@ -443,7 +444,7 @@ def first_video_track_id(source_file):
         for t in mkvmerge_identify(source_file).get("tracks") or []:
             if t.get("type") == "video":
                 return t.get("id", 0)
-    except (subprocess.CalledProcessError, json.JSONDecodeError, TypeError):
+    except (subprocess.CalledProcessError, json.JSONDecodeError, TypeError, RuntimeError):
         pass
     return 0
 
@@ -469,8 +470,22 @@ def run_mkvmerge_video_only(source_file, output_file):
         str(source_file),
     ]
     print(f"    - Running mkvmerge: {' '.join(args)}")
-    run_cmd(args)
-    return file_is_usable(output_file)
+    out_path = Path(output_file)
+    out_path.unlink(missing_ok=True)
+    try:
+        result = subprocess.run(args)
+    except BaseException:
+        # Ctrl+C: never leave a half-written intermediate that resume would reuse.
+        out_path.unlink(missing_ok=True)
+        raise
+    if _mkv_tool_failed(result) or not file_is_usable(out_path):
+        out_path.unlink(missing_ok=True)
+        if _mkv_tool_failed(result):
+            print(f"    - Warning: mkvmerge exited with code {result.returncode}.")
+        return False
+    if result.returncode == 1:
+        print("    - mkvmerge finished with warnings (see above); the intermediate is complete.")
+    return True
 
 
 def prep_is_handbrake_reencode(path):
@@ -697,8 +712,55 @@ def ffprobe_json(path):
     return json.loads(raw)
 
 
+def _run_mkv_tool(command):
+    return subprocess.run(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+def _mkv_tool_failed(result):
+    """MKVToolNix exits 0 on success and 1 on warnings (output is fine).
+
+    Anything else failed: 2 is an error, and a negative code means the tool
+    was killed by a signal (out of memory, a closed output pipe, ...).
+    """
+    return result.returncode not in (0, 1)
+
+
+def _mkv_tool_error(result, default):
+    """The last message line of an MKVToolNix run.
+
+    MKVToolNix prints its errors to stdout, not stderr, so both are read.
+    """
+    lines = [
+        line.strip()
+        for line in re.split(r"[\r\n]+", f"{result.stdout or ''}\n{result.stderr or ''}")
+        if line.strip()
+    ]
+    return lines[-1] if lines else default
+
+
 def mkvmerge_identify(path):
-    return json.loads(run_cmd(["mkvmerge", "-J", str(path)], capture_output=True))
+    result = _run_mkv_tool(["mkvmerge", "-J", str(path)])
+    if _mkv_tool_failed(result) or not result.stdout.strip():
+        raise RuntimeError(_mkv_tool_error(result, "mkvmerge -J failed"))
+    try:
+        info = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"could not parse mkvmerge JSON ({exc})") from exc
+    # mkvmerge -J exits 0 for a file it does not recognize at all.
+    errors = [str(item) for item in info.get("errors") or []]
+    container = info.get("container") or {}
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    if not container.get("recognized", True) or not container.get("supported", True):
+        raise RuntimeError("mkvmerge does not recognize this file as a supported container")
+    return info
 
 
 def _parse_loudnorm_json(stderr_output):
@@ -976,19 +1038,22 @@ def mux_final(dest, encoded_video, source_file, audio_plan, clean_fonts=True, wo
     Default: drop font attachments not referenced by remaining ASS/SSA.
     Matching ignores case, spaces, hyphens, and underscores. Every face in a
     collection is checked, including variable-font instances. Unreadable fonts
-    stay. Non-font attachments stay. --nofontsclean copies every attachment.
+    stay. Kept attachments are copied straight from the source by ID, so their
+    names, MIME types, descriptions, and UIDs stay intact. Non-font attachments
+    stay. --nofontsclean copies every attachment.
     """
     extra = [
         "--no-video", "--no-subtitles", "--no-attachments",
         "--no-chapters", "--no-global-tags",
     ]
     source_tail = ["--no-video", "--no-audio"]
-    attach_args = []
     if clean_fonts:
-        kept = fonts_to_keep(source_file, work_dir)
-        if kept is not None:
-            source_tail.append("--no-attachments")
-            attach_args = attachment_merge_args(kept)
+        kept_ids = fonts_to_keep(source_file, work_dir)
+        if kept_ids is not None:
+            if kept_ids:
+                source_tail += ["--attachments", ",".join(map(str, sorted(kept_ids)))]
+            else:
+                source_tail.append("--no-attachments")
     args = [
         "mkvmerge", "-o", str(dest),
         "--title", "",
@@ -1005,12 +1070,24 @@ def mux_final(dest, encoded_video, source_file, audio_plan, clean_fonts=True, wo
                 "--language", f"0:{item['language']}",
                 "--track-name", f"0:{item.get('title') or ''}",
             ] + sync + [str(item["path"])]
-    args += source_tail + [str(source_file)] + attach_args
+    args += source_tail + [str(source_file)]
     print("Assembling final file with mkvmerge...")
     print(f"    - mkvmerge: {' '.join(args)}")
-    run_cmd(args)
-    if not file_is_usable(dest):
-        raise RuntimeError(f"mkvmerge produced an empty file: {dest}")
+    dest_path = Path(dest)
+    dest_path.unlink(missing_ok=True)
+    try:
+        result = subprocess.run(args)
+    except BaseException:
+        # Ctrl+C: never leave a half-written file that resume would reuse.
+        dest_path.unlink(missing_ok=True)
+        raise
+    if _mkv_tool_failed(result) or not file_is_usable(dest_path):
+        dest_path.unlink(missing_ok=True)
+        if _mkv_tool_failed(result):
+            raise RuntimeError(f"mkvmerge failed (exit {result.returncode})")
+        raise RuntimeError(f"mkvmerge produced an empty file: {dest_path}")
+    if result.returncode == 1:
+        print("    - mkvmerge finished with warnings (see above); the output file is complete.")
 
 
 FONT_MIME_MARKERS = ("font", "truetype", "opentype", "sfnt")
@@ -1023,10 +1100,6 @@ def is_font_attachment(att):
         return True
     suffix = Path(str(att.get("file_name") or "")).suffix.lower()
     return suffix in FONT_EXTENSIONS
-
-
-def safe_font_filename(name):
-    return "".join(c for c in name if c.isalpha() or c.isdigit() or c in " .-_").rstrip() or "font"
 
 
 def _remember_font_name(bucket, name):
@@ -1046,7 +1119,8 @@ def log_font_clean(kept, dropped, missing):
 
 
 _FONT_NAME_IDS = (1, 2, 4, 6, 16, 17)
-_ASS_STYLE_SECTIONS = {"[v4+ styles]", "[v4 styles]"}
+_ASS_STYLE_SECTIONS = {"[v4+ styles]", "[v4 styles]", "[v4++ styles]"}
+_ASS_OVERRIDE_BLOCK = re.compile(r"\{([^}]*)\}")
 _ASS_FN_TAG = re.compile(r"\\fn([^\\}]+)")
 
 
@@ -1074,9 +1148,9 @@ def _read_text(path):
 def read_ass_font_names(ass_path):
     """Fonts requested by Style lines and inline \\fn tags, in original spelling.
 
-    Names come from every [V4 Styles] / [V4+ Styles] line and from every \\fn
-    override in [Events], including Comment lines. The caller strips a leading
-    @ when matching.
+    Names come from every [V4 Styles] / [V4+ Styles] / [V4++ Styles] line and
+    from every \\fn override inside {...} blocks in [Events], including Comment
+    lines. The caller strips a leading @ when matching.
     """
     fonts = set()
     in_styles = False
@@ -1103,10 +1177,13 @@ def read_ass_font_names(ass_path):
                 if len(columns) > fontname_idx and columns[fontname_idx]:
                     fonts.add(columns[fontname_idx])
         elif in_events:
-            for match in _ASS_FN_TAG.findall(line):
-                name = match.strip()
-                if name:
-                    fonts.add(name)
+            # Override tags only work inside {...}; a \fn in the plain text
+            # is shown literally and requests no font.
+            for block in _ASS_OVERRIDE_BLOCK.findall(line):
+                for match in _ASS_FN_TAG.findall(block):
+                    name = match.strip()
+                    if name:
+                        fonts.add(name)
     return fonts
 
 
@@ -1287,11 +1364,10 @@ def _file_sha256(path):
 
 
 class _FontInfo:
-    def __init__(self, file_name, attachment_id, order, attachment):
+    def __init__(self, file_name, attachment_id, order):
         self.file_name = file_name
         self.attachment_id = attachment_id
         self.order = order
-        self.attachment = attachment
         self.names = set()
         self.display = None
         self.content_hash = None
@@ -1480,18 +1556,47 @@ def _font_log_name(font):
 
 def _extract_attachment(source_file, attachment_id, dest):
     dest.parent.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        ["mkvextract", "attachments", str(source_file), f"{attachment_id}:{dest}"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+    dest.unlink(missing_ok=True)
+    result = _run_mkv_tool(
+        ["mkvextract", "attachments", str(source_file), f"{attachment_id}:{dest}"]
     )
-    if result.returncode > 1 or not dest.is_file():
-        detail = (result.stderr or result.stdout or "mkvextract failed").strip().splitlines()
-        message = detail[-1] if detail else "mkvextract failed"
-        raise RuntimeError(message)
+    if _mkv_tool_failed(result) or not dest.is_file():
+        raise RuntimeError(_mkv_tool_error(result, "mkvextract failed"))
+
+
+def _extract_fonts(source_file, attachments, work):
+    """Extract font attachments. Returns attachment ID -> file, or -> error text.
+
+    One mkvextract call handles all of them. If that call fails (including
+    hitting an OS command-line length limit on files with many fonts), each
+    attachment is retried on its own, so one bad attachment only affects
+    itself.
+    """
+    dests = {int(item["id"]): work / f"att_{int(item['id'])}" for item in attachments}
+    if not dests:
+        return {}
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        result = _run_mkv_tool(
+            ["mkvextract", "attachments", str(source_file)]
+            + [f"{attachment_id}:{dest}" for attachment_id, dest in dests.items()]
+        )
+    except OSError:
+        result = None
+    if (
+        result is not None
+        and not _mkv_tool_failed(result)
+        and all(dest.is_file() for dest in dests.values())
+    ):
+        return dict(dests)
+    extracted = {}
+    for attachment_id, dest in dests.items():
+        try:
+            _extract_attachment(source_file, attachment_id, dest)
+            extracted[attachment_id] = dest
+        except RuntimeError as exc:
+            extracted[attachment_id] = _short_error(exc)
+    return extracted
 
 
 def _inspect_attached_font(info, dest):
@@ -1511,35 +1616,34 @@ def _inspect_attached_font(info, dest):
     return info
 
 
-def _mkv_option_value(value):
-    """A value that starts with @ would be read as an mkvmerge options file."""
-    text = str(value)
-    if text.startswith("@"):
-        return "@" + text
-    return text
-
-
 def _ass_tracks(info):
     tracks = []
     for track in info.get("tracks") or []:
         if track.get("type") != "subtitles":
             continue
-        codec_id = str((track.get("properties") or {}).get("codec_id") or "")
-        codec = str(track.get("codec") or "")
-        if "S_TEXT/ASS" in codec_id or "S_TEXT/SSA" in codec_id or "SubStationAlpha" in codec:
+        props = track.get("properties") or {}
+        blob = f"{props.get('codec_id') or ''} {track.get('codec') or ''}"
+        if "S_TEXT/ASS" in blob or "S_TEXT/SSA" in blob or "SubStationAlpha" in blob:
             tracks.append(track)
     return tracks
 
 
+def _track_label(track):
+    props = track.get("properties") or {}
+    label = f"Track {track.get('id')}"
+    name = props.get("track_name") or ""
+    if name:
+        label += f" – {name}"
+    return label + f" [{props.get('language') or 'und'}]"
+
+
 def _ensure_work_dir(work_dir):
-    if work_dir:
-        path = Path(work_dir)
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-    return Path(tempfile.mkdtemp(prefix="font_tmp_"))
+    path = Path(work_dir)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
-def collect_referenced_fonts(source_file, info, work_dir):
+def collect_referenced_fonts(source_file, info, work_dir=None):
     """ASS/SSA font names.
 
     Returns (spellings, error or None, has_ass_tracks). On error the spelling
@@ -1548,37 +1652,31 @@ def collect_referenced_fonts(source_file, info, work_dir):
     ass_tracks = _ass_tracks(info)
     if not ass_tracks:
         return [], None, False
-    temp_dir = _ensure_work_dir(work_dir)
-    extract = ["mkvextract", "tracks", str(source_file)]
-    ass_files = []
-    for track in ass_tracks:
-        out_ass = temp_dir / f"subs_{track['id']}.ass"
-        extract.append(f"{track['id']}:{out_ass}")
-        ass_files.append(out_ass)
-    print(f"    - Font cleaner: reading {len(ass_tracks)} ASS/SSA track(s)...")
-    result = subprocess.run(
-        extract,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if result.returncode > 1 or any(not path.is_file() for path in ass_files):
-        detail = (result.stderr or result.stdout or "mkvextract failed").strip().splitlines()
-        message = detail[-1] if detail else "could not extract subtitles"
-        print(f"      Warning: {message}")
-        return [], message, True
-    requested = []
-    for ass_file in ass_files:
-        try:
-            found = read_ass_font_names(ass_file)
-        except OSError as exc:
-            message = _short_error(exc)
+    base_dir = _ensure_work_dir(work_dir) if work_dir else None
+    with tempfile.TemporaryDirectory(prefix="subtitle_ass_", dir=base_dir) as tmp:
+        temp_dir = Path(tmp)
+        extract = ["mkvextract", "tracks", str(source_file)]
+        ass_files = []
+        for track in ass_tracks:
+            out_ass = temp_dir / f"track_{track['id']}.ass"
+            extract.append(f"{track['id']}:{out_ass}")
+            ass_files.append(out_ass)
+        print(f"    - Font cleaner: reading {len(ass_tracks)} ASS/SSA track(s)...")
+        result = _run_mkv_tool(extract)
+        if _mkv_tool_failed(result) or any(not path.is_file() for path in ass_files):
+            message = _mkv_tool_error(result, "could not extract subtitles")
             print(f"      Warning: {message}")
             return [], message, True
-        print(f"      - {ass_file.name}: {len(found)} font name(s)")
-        requested.extend(found)
+        requested = []
+        for track, ass_file in zip(ass_tracks, ass_files):
+            try:
+                found = read_ass_font_names(ass_file)
+            except OSError as exc:
+                message = _short_error(exc)
+                print(f"      Warning: {message}")
+                return [], message, True
+            print(f"      - {_track_label(track)}: {len(found)} font(s) referenced")
+            requested.extend(sorted(found))
     shown = _unique_requested(requested)
     print(f"    - Fonts referenced by subtitles: {'; '.join(shown) if shown else '(none)'}")
     return requested, None, True
@@ -1591,8 +1689,8 @@ def _missing_font_names(labels):
     return missing
 
 
-def fonts_to_keep(source_file, work_dir):
-    """Attachments to re-add, or None when every attachment should be copied.
+def fonts_to_keep(source_file, work_dir=None):
+    """Attachment IDs to keep, or None when every attachment should be copied.
 
     A font stays when any face matches a subtitle name, when its filename
     matches, or when the file cannot be read. Names match with case, spaces,
@@ -1600,9 +1698,11 @@ def fonts_to_keep(source_file, work_dir):
     in a collection is read, including variable-font instances. Byte-identical
     copies are kept once. Other attachments are always kept.
 
-    None means the caller copies the source attachments unchanged. That happens
-    when there is nothing to filter, fonttools is missing, or a kept attachment
-    could not be extracted.
+    Kept attachments are selected by ID straight from the source file via
+    mkvmerge --attachments, so their names, MIME types, descriptions, and UIDs
+    stay intact. None means the caller copies every source attachment
+    unchanged (when there are no font attachments, or fonttools is missing).
+    An empty list means all attachments are unused fonts and should be dropped.
 
     Prints FONT_CLEAN lines for the encode log: kept and dropped use the font's
     full name, missing uses the name written in the subtitles.
@@ -1614,19 +1714,14 @@ def fonts_to_keep(source_file, work_dir):
     other_atts = [item for item in attachments if id(item) not in font_ids]
     if not font_atts:
         print("    - Font cleaner: no font attachments.")
-        temp_dir = _ensure_work_dir(work_dir) if _ass_tracks(info) else None
-        try:
-            requested, subtitle_error, _has_ass = collect_referenced_fonts(
-                source_file, info, temp_dir,
-            )
-            if subtitle_error:
-                print(f"    - Font cleaner: subtitles could not be read ({subtitle_error}).")
-                log_font_clean({}, {}, {})
-            else:
-                log_font_clean({}, {}, _missing_font_names(_unique_requested(requested)))
-        finally:
-            if temp_dir is not None and work_dir is None:
-                shutil.rmtree(temp_dir, ignore_errors=True)
+        requested, subtitle_error, _has_ass = collect_referenced_fonts(
+            source_file, info, work_dir,
+        )
+        if subtitle_error:
+            print(f"    - Font cleaner: subtitles could not be read ({subtitle_error}).")
+            log_font_clean({}, {}, {})
+        else:
+            log_font_clean({}, {}, _missing_font_names(_unique_requested(requested)))
         return None
     if not fonttools_available():
         print(
@@ -1637,40 +1732,43 @@ def fonts_to_keep(source_file, work_dir):
         print("    - FONT_CLEAN skipped: fonttools missing")
         return None
 
-    temp_dir = _ensure_work_dir(work_dir)
-    requested, subtitle_error, has_ass = collect_referenced_fonts(source_file, info, temp_dir)
-    keep_unused = subtitle_error is not None
-    if subtitle_error:
-        unused_reason = (
-            f"WARNING: subtitles could not be read ({subtitle_error}); keeping it"
+    base_dir = _ensure_work_dir(work_dir) if work_dir else None
+    with tempfile.TemporaryDirectory(prefix="subtitle_fonts_", dir=base_dir) as tmp:
+        temp_dir = Path(tmp)
+        requested, subtitle_error, has_ass = collect_referenced_fonts(
+            source_file, info, temp_dir,
         )
-        print(f"    - Font cleaner: subtitles could not be read ({subtitle_error}); keeping every font.")
-    elif not has_ass:
-        unused_reason = "not used by any subtitle"
-        print("    - Font cleaner: no ASS/SSA tracks; dropping every font attachment.")
-    elif not requested:
-        unused_reason = "not used by any subtitle"
-        print(
-            f"    - Font cleaner: subtitles name no fonts; "
-            f"dropping all {len(font_atts)} font attachment(s)."
-        )
-    else:
-        unused_reason = "not used by any subtitle"
+        keep_unused = subtitle_error is not None
+        if subtitle_error:
+            unused_reason = (
+                f"WARNING: subtitles could not be read ({subtitle_error}); keeping it"
+            )
+            print(
+                f"    - Font cleaner: subtitles could not be read ({subtitle_error}); "
+                "keeping every font."
+            )
+        elif not has_ass:
+            unused_reason = "not used by any subtitle"
+            print("    - Font cleaner: no ASS/SSA tracks; font attachments are unused.")
+        elif not requested:
+            unused_reason = "not used by any subtitle"
+            print("    - Font cleaner: subtitles name no fonts; font attachments are unused.")
+        else:
+            unused_reason = "not used by any subtitle"
 
-    print(f"    - Font cleaner: checking {len(font_atts)} font attachment(s)...")
-    fonts = []
-    for order, att in enumerate(font_atts):
-        file_name = str(att.get("file_name") or f"id {att.get('id')}")
-        dest = temp_dir / f"att_{att['id']}_{safe_font_filename(file_name)}"
-        att["temp_path"] = dest
-        font = _FontInfo(file_name, att.get("id"), order, att)
-        try:
-            _extract_attachment(source_file, att["id"], dest)
-        except RuntimeError as exc:
-            font.problem = _short_error(exc)
-            fonts.append(font)
-            continue
-        fonts.append(_inspect_attached_font(font, dest))
+        print(f"    - Font cleaner: checking {len(font_atts)} font attachment(s)...")
+        fonts = []
+        extracted = _extract_fonts(source_file, font_atts, temp_dir)
+        for order, att in enumerate(font_atts):
+            att_id = int(att["id"])
+            file_name = str(att.get("file_name") or f"attachment {att_id}")
+            font = _FontInfo(file_name, att_id, order)
+            dest = extracted[att_id]
+            if isinstance(dest, str):
+                font.problem = dest
+                fonts.append(font)
+                continue
+            fonts.append(_inspect_attached_font(font, dest))
 
     plan = _decide_fonts(
         fonts,
@@ -1680,36 +1778,11 @@ def fonts_to_keep(source_file, work_dir):
     )
     by_order = {font.order: font for font in fonts}
 
-    kept = []
-    missing_files = []
-    for order, action, _reason in plan.decisions:
-        if action != "keep":
-            continue
-        font = by_order[order]
-        path = font.attachment.get("temp_path")
-        if not path or not Path(path).is_file():
-            missing_files.append(font.file_name)
-            continue
-        kept.append(font.attachment)
-
-    for att in other_atts:
-        file_name = str(att.get("file_name") or "att")
-        dest = temp_dir / f"other_{att['id']}_{safe_font_filename(file_name)}"
-        att["temp_path"] = dest
-        try:
-            _extract_attachment(source_file, att["id"], dest)
-        except RuntimeError as exc:
-            missing_files.append(f"{file_name} ({_short_error(exc)})")
-            continue
-        kept.append(att)
-
-    if missing_files:
-        print(
-            "    - Font cleaner: could not extract attachments that must be kept "
-            f"({'; '.join(missing_files)}). Leaving every attachment in place."
-        )
-        print("    - FONT_CLEAN skipped: extract failed")
-        return None
+    kept_ids = [
+        by_order[order].attachment_id
+        for order, action, _reason in plan.decisions
+        if action == "keep"
+    ] + [int(att["id"]) for att in other_atts]
 
     if other_atts:
         print(f"    - Font cleaner: keeping {len(other_atts)} non-font attachment(s).")
@@ -1737,23 +1810,7 @@ def fonts_to_keep(source_file, work_dir):
         f"dropping {plan.remove_count}."
     )
     log_font_clean(kept_names, dropped_names, _missing_font_names(plan.unmatched))
-    return kept
-
-
-def attachment_merge_args(attachments):
-    args = []
-    for att in attachments:
-        path = att.get("temp_path")
-        if not path:
-            continue
-        mime = att.get("content_type") or "application/octet-stream"
-        name = att.get("file_name") or Path(path).name
-        args += [
-            "--attachment-name", _mkv_option_value(name),
-            "--attachment-mime-type", mime,
-            "--attach-file", str(path),
-        ]
-    return args
+    return kept_ids
 
 
 # --- CROPDETECT LOGIC FROM cropdetect/cropdetect.py ---
