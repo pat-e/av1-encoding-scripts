@@ -213,4 +213,4 @@ mv ~/temp2/completed/*.mkv ~/temp3/completed/*.tbl ~/temp4/
 cd ~/temp4 && av1grain.py --preset 16mm        # tables win; files without one get 16mm
 ```
 
-[`mdegrain_old.py`](mdegrain_old.py) is a legacy version kept in this folder only as a reference.
+[`legacy/`](legacy/) holds older versions of `mdegrain.py` and `av1grain.py`, kept only as a backup/reference.
