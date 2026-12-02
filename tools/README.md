@@ -99,23 +99,23 @@ A file that already has grain goes to `failed/` unless you pass `--replace`.
 
 There is no CPU pin. Applying grain does not re-encode.
 
-### Strength
+### Strength & Presets
 
-Default is `--iso 1200`, the same grain as Av1an `--photon-noise 12`. Av1an stores ISO as strength × 100, luma only, unless you also pass `--chroma`.
+Default is `--preset MaxMid` whenever no `--iso` / `--preset` flag is given and no matching `<name>.tbl` grain table is present.
+
+Use either `--iso` or `--preset`, not both. With `--iso`, Av1an stores ISO as strength × 100, luma only, unless you also pass `--chroma`:
 
 | Av1an | this script | Typical use |
 | :--- | :--- | :--- |
 | `--photon-noise 4` | `--iso 400` | Light. Clean modern shows, anime |
 | `--photon-noise 8` | `--iso 800` | |
-| `--photon-noise 12` | `--iso 1200` | Default. Ordinary TV |
+| `--photon-noise 12` | `--iso 1200` | Ordinary TV |
 | `--photon-noise 16` | `--iso 1600` | Grainier, film-based shows |
 | `--photon-noise 24` | `--iso 2400` | Heavy, old film |
 
 Recommended ISO range is 100–6400. `--chroma` adds grain on the colour planes as well (Av1an's `--chroma-noise`). It only works with `--iso`.
 
-### Presets
-
-Use either `--iso` or `--preset`, not both. Built-in stock names: `Super8`, `MaxMid`, `16mm`, `Classic35`, `Modern35`.
+Built-in `--preset` stock names: `Super8`, `MaxMid` (default), `16mm`, `Classic35`, `Modern35`.
 
 For `16mm`, `Classic35`, and `Modern35` the suffix picks the stock:
 

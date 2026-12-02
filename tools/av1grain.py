@@ -45,7 +45,7 @@ DIR_FAILED = Path("failed")
 DIR_SKIPPED = Path("skipped")
 REQUIRED_TOOLS = ["grav1synth", "mkvmerge", "ffprobe"]
 GRAV1SYNTH_URL = "https://github.com/rust-av/grav1synth"
-DEFAULT_ISO = 1200  # = Av1an --photon-noise 12 (Av1an uses ISO = strength * 100)
+DEFAULT_PRESET = "MaxMid"
 TABLE_SUFFIX = ".tbl"
 TABLE_HEADER = "filmgrn1"
 TICKS_PER_SECOND = 10_000_000  # AV1 film grain table timestamps
@@ -1062,9 +1062,9 @@ Folders (created in the current folder, like xav_automation.py):
   failed/      inputs that failed (e.g. already has grain, check mismatch)
   conv_logs/   one log per file (simplified entry for skipped files)
 
-Default (no grain option given): --iso 1200, the same grain as Av1an's
---photon-noise 12 (Av1an turns its strength into ISO = strength x 100, luma only
-unless --chroma-noise). Use either --iso or --preset, not both.
+Default (no grain option given, and no <name>.tbl next to the MKV): --preset MaxMid.
+Use either --iso or --preset, not both. (Av1an's --photon-noise N corresponds to
+--iso N*100, luma only unless --chroma is also given.)
 
 Grain tables: if <name>.tbl sits next to <name>.mkv (mdegrain.py writes one per
 movie, measured from the grainy original), that table is applied to that movie
@@ -1085,13 +1085,16 @@ examples:
       check that grav1synth, mkvmerge and ffprobe are on PATH
 
   av1grain.py
-      default: --iso 1200 (= Av1an --photon-noise 12), "normal" TV shows
+      default: --preset MaxMid (or <name>.tbl when a measured table sits next to the MKV)
 
   av1grain.py --iso 400
       light grain (= Av1an --photon-noise 4), e.g. clean modern shows / anime
 
   av1grain.py --iso 800
       = Av1an --photon-noise 8
+
+  av1grain.py --iso 1200
+      = Av1an --photon-noise 12, "normal" TV shows
 
   av1grain.py --iso 1600
       = Av1an --photon-noise 16, grainier film-based shows
@@ -1127,8 +1130,9 @@ see also: grav1synth presets""",
     )
     g = parser.add_mutually_exclusive_group()
     g.add_argument("--iso", type=int, metavar="N",
-                   help=f"photon-noise grain strength, 100-6400 recommended (default: {DEFAULT_ISO} = Av1an --photon-noise 12)")
-    g.add_argument("--preset", metavar="NAME", help="built-in film stock preset, e.g. 16mm or Classic35-2")
+                   help="photon-noise grain strength, 100-6400 recommended (= Av1an --photon-noise N * 100)")
+    g.add_argument("--preset", metavar="NAME",
+                   help=f"built-in film stock preset, e.g. MaxMid, 16mm, or Classic35-2 (default: {DEFAULT_PRESET})")
     parser.add_argument("--chroma", action="store_true", help="with --iso: add grain to chroma as well")
     parser.add_argument("--replace", action="store_true", help="overwrite existing grain (otherwise such files go to failed/)")
     t = parser.add_mutually_exclusive_group()
@@ -1145,16 +1149,16 @@ see also: grav1synth presets""",
         sys.exit(0)
     if a.iso is not None and a.iso < 1:
         parser.error("--iso must be >= 1")
-    if a.chroma and a.preset is not None:
-        parser.error("--chroma only works with --iso")
     if a.tables_only and (a.iso is not None or a.preset is not None or a.chroma):
         parser.error("--tables-only applies only grain tables; drop --iso / --preset / --chroma")
+    if a.chroma and a.iso is None:
+        parser.error("--chroma only works with --iso")
     explicit = a.iso is not None or a.preset is not None
     if a.iso is None and a.preset is None:
-        a.iso = DEFAULT_ISO
+        a.preset = DEFAULT_PRESET
     grain = ["--iso", str(a.iso)] if a.iso is not None else ["--preset", a.preset]
     if a.chroma:
         grain.append("--chroma")
-    label = " ".join(grain) if explicit else f"the default --iso {DEFAULT_ISO}"
+    label = " ".join(grain) if explicit else f"the default --preset {DEFAULT_PRESET}"
     mode = "only" if a.tables_only else "ignore" if a.ignore_tables else "auto"
     main(grain, replace=a.replace, table_mode=mode, fallback_label=label)
