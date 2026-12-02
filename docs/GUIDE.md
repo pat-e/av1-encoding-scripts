@@ -34,13 +34,12 @@ The scripts require several external tools to be installed and available in your
 *   **Automated Batch Processing**: Simply place your `.mkv` files in the same directory as the script. The script will process them one by one.
 *   **Resumable Encoding**: `svt_opus_encoder.py` and `aom_opus_encoder.py` pass `--resume` to `av1an`. All three scripts reuse an existing `.prep.mkv` intermediate, encoded video (`temp-*.mkv`), and remuxed `output-*.mkv` when those files are already usable. If an encode fails, the source is moved to `failed/` and intermediates are kept so a retry can continue.
 *   **Audio Normalization and Downmixing**:
-    *   Extracts audio tracks to FLAC with DRC disabled (`-drc_scale 0`).
-    *   Applies a two-pass linear constant-gain loudness normalization (Target: -18.0 LUFS, True Peak: -1.5 dBTP, LRA: 20 LU). Configurable via `--norm-i` and `--norm-tp`.
-    *   After loudnorm, the FLAC is pinned back to the source sample rate so `opusenc` tags Input Sample Rate correctly (Opus still encodes at 48 kHz).
-    *   Downmixes 5.1/7.1 surround sound to stereo unless `--no-downmix` is specified, or the filename ends with `nodownmix` right before `.mkv` (e.g. `Movie.2016-GROUP.nodownmix.mkv`, case-insensitive; tag is kept on the output and the decision is logged in `conv_logs/`). All scripts use a robust multi-pass downmix filter fallback system to prevent clipping.
-    *   Encodes to Opus with bitrates automatically chosen based on the channel count (e.g., 128k for Stereo, 256k for 5.1).
-    *   Directly remuxes existing `aac` or `opus` tracks without re-encoding.
-    *   Preserves track languages (including IETF tags), titles, Matroska flags, and delays.
+    *   **Zero-temp-FLAC streaming pipeline**: Pass 1 measures loudness directly from the source MKV with DRC disabled (`-drc_scale 0`), and Pass 2 pipes lossless 24-bit FLAC straight from `ffmpeg` into `opusenc` (no multi-GB temporary FLAC files on disk).
+    *   **Two-pass linear loudness normalization**: Target defaults to **`-18.0 LUFS`** when downmixing and **`-23.0 LUFS`** (EBU R128 film/surround standard) when `--no-downmix` or a `*nodownmix.mkv` filename tag is active, with True Peak `-1.5 dBTP`, `LRA = 50.0 LU` (FFmpeg's maximum, preventing premature dynamic mode on wide cinematic mixes), and `dual_mono=true` for mono tracks. Configurable via `--norm-i` / `--norm-tp`, or disabled completely with `--no-norm` (single-pass encode). Pass 2 logs output loudness, true peak, and `Linear` vs `Dynamic` result into `conv_logs/`.
+    *   **Single-step 48 kHz resampling + RFC 7845 header restoration**: Resamples once directly to 48 kHz using `soxr` (`precision=28`, when built into FFmpeg) and patches RFC 7845 `OpusHead` Input Sample Rate + Ogg page 0 CRC so the MKV header still reports the original source sample rate without double resampling.
+    *   **Layout-aware stereo downmixing**: Enabled by default using `--downmix [nightmode|balanced|standard]` (`nightmode` = Jellyfin NightmodeDialogue, `balanced` = +6 dB dialogue lift with fuller music/ambience, `standard` = neutral ITU-R BS.775 / RFC 7845). Uses `ffprobe`'s exact channel layout (`5.1` back `BL/BR` vs `5.1(side)` `SL/SR`, `5.0`, `6.1`, `7.1`, `4.0`, `quad`, `3.0`, `2.1`, etc.) with `pan '<'` clipping protection. Skip globally with `--no-downmix` or per file by ending the filename with `nodownmix` right before `.mkv` (e.g. `Movie.2016-GROUP.nodownmix.mkv`, case-insensitive; tag is kept on the output and the decision is logged in `conv_logs/`).
+    *   **Smart codec & bitrate handling**: Stereo/mono `aac` and `opus` tracks are always remuxed untouched. Multi-channel (`>2ch`) `aac` and `opus` tracks are remuxed untouched when downmix is disabled, or downmixed to stereo Opus when downmix is enabled. All other codecs are encoded with `opusenc --vbr` at quality-first bitrates (~64 kbps per full-range channel: e.g., `64k` mono, `128k` stereo, `320k` 5.1, `384k` 6.1, `448k` 7.1) with Lavf/Lavc metadata tags stripped.
+    *   **Full MKV metadata preservation**: Uses `mkvmerge -J` for exact millisecond track sync (`minimum_timestamp`), BCP-47 languages (`language_ietf`), track titles, and Matroska track flags (`default`, `forced`, `enabled`, `hearing_impaired`, `visual_impaired`, `text_descriptions`, `commentary`, `original`), and captures `ffmpeg`, `opusenc`, and `mkvmerge` output in `conv_logs/`.
 *   **VFR to CFR Conversion**: Detects Variable Frame Rate (VFR) media and converts it to Constant Frame Rate (CFR) when needed.
     *   `svt_opus_encoder.py` and `aom_opus_encoder.py` use MediaInfo `FrameRate_Mode`. ≤1080p SDR always gets a HandBrake x264 all-intra intermediate. 4K/HDR CFR is an mkvmerge video-only remux (keeps HDR/DoVi metadata). VFR 4K/HDR uses HandBrake `x265_10bit`. ffmpeg is a fallback.
     *   `xav_automation.py` does not trust MediaInfo/ffprobe "CFR" flags. A packet-PTS probe must prove CFR, MediaInfo must not report VFR, and the pixel format must already be `yuv420p` or `yuv420p10le` before HandBrake is skipped. Then mkvmerge video-only remuxes (1080p or 4K/HDR). Otherwise HandBrake converts to CFR and to an xav-compatible 4:2:0 8-bit or 10-bit format. ffmpeg is a fallback.
@@ -74,12 +73,14 @@ aom_opus_encoder.py [options]
 ```
 
 **Options:**
-*   `--no-downmix`: Preserve original audio channel layout (do not downmix 5.1/7.1 to stereo) for the whole batch. Can also be triggered per file without the flag by ending its filename with `nodownmix` right before `.mkv` (case-insensitive; tag is kept in `completed/` and the decision is logged in `conv_logs/`). AAC/Opus tracks are always remuxed.
+*   `--downmix [MODE]`: Stereo downmix profile for multi-channel (`>2ch`) audio tracks (including `>2ch` AAC/Opus): `nightmode` (default, Jellyfin NightmodeDialogue), `balanced` (+6 dB dialogue lift, fuller music/ambience), or `standard` (neutral ITU-R BS.775 / RFC 7845). Mutually exclusive with `--no-downmix`.
+*   `--no-downmix`: Preserve original audio channel layouts (also keeps `>2ch` AAC/Opus untouched; defaults loudness target to `-23.0 LUFS` unless `--norm-i` is set) for the whole batch. Can also be triggered per file without the flag by ending its filename with `nodownmix` right before `.mkv` (case-insensitive; tag is kept in `completed/` and the decision is logged in `conv_logs/`). Stereo/mono AAC/Opus tracks are always remuxed.
 *   `--autocrop`: Automatically detect and crop black bars from the video.
 *   `--grain <int>`: Set the `photon-noise` value for grain synthesis. Disabled by default.
 *   `--crf <int>`: Override aom `cq-level`. Default: 25 for all resolutions (SDR and HDR).
-*   `--norm-i <float>`: Target integrated loudness in LUFS (default: -18.0).
-*   `--norm-tp <float>`: True-peak ceiling in dBTP (default: -1.5).
+*   `--norm-i <float>`: Target integrated loudness in LUFS (default: `-18.0` when downmixing, `-23.0` with `--no-downmix` or a `nodownmix` tag).
+*   `--norm-tp <float>`: True-peak ceiling in dBTP (default: `-1.5`).
+*   `--no-norm`: Disable loudness normalization completely (single-pass audio encode).
 *   `--nofontsclean`, `-nfc`: Keep every font attachment. Default: drop fonts that remaining ASS/SSA tracks do not name. A font that cannot be read is kept.
 
 **Workflow specific to `aom_opus_encoder.py`:**
@@ -95,14 +96,16 @@ svt_opus_encoder.py [options]
 ```
 
 **Options:**
-*   `--no-downmix`: Preserve original audio channel layout (do not downmix 5.1/7.1 to stereo) for the whole batch. Can also be triggered per file without the flag by ending its filename with `nodownmix` right before `.mkv` (case-insensitive; tag is kept in `completed/` and the decision is logged in `conv_logs/`). AAC/Opus tracks are always remuxed.
+*   `--downmix [MODE]`: Stereo downmix profile for multi-channel (`>2ch`) audio tracks (including `>2ch` AAC/Opus): `nightmode` (default, Jellyfin NightmodeDialogue), `balanced` (+6 dB dialogue lift, fuller music/ambience), or `standard` (neutral ITU-R BS.775 / RFC 7845). Mutually exclusive with `--no-downmix`.
+*   `--no-downmix`: Preserve original audio channel layouts (also keeps `>2ch` AAC/Opus untouched; defaults loudness target to `-23.0 LUFS` unless `--norm-i` is set) for the whole batch. Can also be triggered per file without the flag by ending its filename with `nodownmix` right before `.mkv` (case-insensitive; tag is kept in `completed/` and the decision is logged in `conv_logs/`). Stereo/mono AAC/Opus tracks are always remuxed.
 *   `--autocrop`: Automatically detect and crop black bars from the video.
 *   `--preset <int>`: Override SVT-AV1 preset. Default: 1 if height ≤1080 and SDR, else 2.
 *   `--crf <int>`: Override SVT-AV1 CRF. Default: 30 for all resolutions (SDR and HDR).
 *   `--grain <int>`: Set the `film-grain` value. Adjusts the film grain synthesis level. Disabled by default.
 *   `--tune <int>`: SVT-AV1-Essential `--tune` mode: 0=VQ, 1=PSNR, 2=SSIM, 3=IQ, 4=MS_SSIM (default: 2 = SSIM).
-*   `--norm-i <float>`: Target integrated loudness in LUFS (default: -18.0).
-*   `--norm-tp <float>`: True-peak ceiling in dBTP (default: -1.5).
+*   `--norm-i <float>`: Target integrated loudness in LUFS (default: `-18.0` when downmixing, `-23.0` with `--no-downmix` or a `nodownmix` tag).
+*   `--norm-tp <float>`: True-peak ceiling in dBTP (default: `-1.5`).
+*   `--no-norm`: Disable loudness normalization completely (single-pass audio encode).
 *   `--nofontsclean`, `-nfc`: Keep every font attachment. Default: drop fonts that remaining ASS/SSA tracks do not name. A font that cannot be read is kept.
 
 **Workflow specific to `svt_opus_encoder.py`:**
@@ -118,12 +121,14 @@ xav_automation.py [options]
 ```
 
 **Options:**
-*   `--no-downmix`: Keep surround on re-encoded tracks (no Nightmode Dialogue pan) for the whole batch. You can also trigger no-downmix for a single file without the flag by ending its filename with `nodownmix` right before `.mkv` (e.g. `Movie.2016-GROUP.nodownmix.mkv`, case-insensitive, preceded by `.`, `-`, `_`, or space). The tag is kept on the output filename in `completed/`, and each file’s decision is logged in `conv_logs/` (e.g. `No-downmix: yes (filename tag)`). AAC/Opus are always remuxed.
+*   `--downmix [MODE]`: Stereo downmix profile for multi-channel (`>2ch`) audio tracks (including `>2ch` AAC/Opus): `nightmode` (default, Jellyfin NightmodeDialogue), `balanced` (+6 dB dialogue lift, fuller music/ambience), or `standard` (neutral ITU-R BS.775 / RFC 7845). Mutually exclusive with `--no-downmix`.
+*   `--no-downmix`: Keep surround layouts (also keeps `>2ch` AAC/Opus untouched; defaults loudness target to `-23.0 LUFS` unless `--norm-i` is set) for the whole batch. You can also trigger no-downmix for a single file without the flag by ending its filename with `nodownmix` right before `.mkv` (e.g. `Movie.2016-GROUP.nodownmix.mkv`, case-insensitive, preceded by `.`, `-`, `_`, or space). The tag is kept on the output filename in `completed/`, and each file’s decision is logged in `conv_logs/` (e.g. `No-downmix: yes (filename tag)`). Stereo/mono AAC/Opus are always remuxed.
 *   `--preset <int>`: Override SVT-AV1 preset. Default: 1 if height ≤1080, else 2 (height only; HDR 1080p still uses preset 1 unless overridden).
 *   `--tune <int>`: SVT-AV1-Essential `--tune` mode: 0=VQ, 1=PSNR, 2=SSIM, 3=IQ, 4=MS_SSIM (default: 2 = SSIM).
 *   `--crf <int>`: Override SVT-AV1 CRF. Default: 30 for all resolutions (SDR and HDR). Always passed so Essential does not use CRF 35 above 1080p.
-*   `--norm-i <float>`: Target integrated loudness in LUFS (default: -18.0).
-*   `--norm-tp <float>`: True-peak ceiling in dBTP (default: -1.5).
+*   `--norm-i <float>`: Target integrated loudness in LUFS (default: `-18.0` when downmixing, `-23.0` with `--no-downmix` or a `nodownmix` tag).
+*   `--norm-tp <float>`: True-peak ceiling in dBTP (default: `-1.5`).
+*   `--no-norm`: Disable loudness normalization completely (single-pass audio encode).
 *   `--nofontsclean`, `-nfc`: Keep every font attachment. Default: drop fonts that remaining ASS/SSA tracks do not name. A font that cannot be read is kept.
 *   `--workers <N>`: Override xav `-w`. Default is `allowed_cpus // 2` after reserving the last two logical CPUs (15 on a 32-thread CPU such as a 7950X3D).
 *   `--reserve-threads <N>`: How many logical CPUs at the high end xav must not use (default: 2). On 32 threads that is CPUs `0-29`. On Windows this is one group of at most 64; every logical CPU past that stays free too.
@@ -134,7 +139,7 @@ xav_automation.py [options]
 1. **CFR / pixel-format gate**: ffprobe packet PTS must prove CFR (fail-closed). MediaInfo `FrameRate_Mode` is not treated as proof of CFR. If MediaInfo reports VFR, HandBrake always runs. A few GOP-start or probe-window duration outliers are allowed so real CFR MKVs are not sent to HandBrake. xav accepts only `yuv420p` or `yuv420p10le`; anything else (4:2:2, 4:4:4, RGB, 12-bit+) is converted.
 2. **Video Preparation**: Skip HandBrake only when packets prove CFR, MediaInfo is not VFR, and the pixel format is already xav-compatible. Then mkvmerge video-only remuxes (1080p or 4K/HDR; no re-encode; keeps HDR10/DoVi track properties). Otherwise HandBrake: x264 all-intra for ≤1080p SDR 8-bit 4:2:0, `x264_10bit` all-intra for 1080p SDR that needs 10-bit, `x265_10bit` normal GOP for >1080p or HDR. ffmpeg is a fallback if HandBrake produces an empty file.
 3. **Video Encode**: `xav` handles autocrop, scene-detect, and chunking natively. Linux starts it as `taskset -c 0-(N-3) xav -e svt-av1 -p "--preset <p> --tune <t> --crf <c> --lp 2" -w <allowed/2> -b 1`. Windows starts the same `xav` command and sets that CPU list as the process affinity mask before `xav` runs, so the SVT workers inherit it. The last two logical CPUs stay free (on a 32-thread CPU: cores 0–29 and 15 workers, the same density as av1an `--set-thread-affinity 2` / `-w 15`). A Windows mask cannot name CPU 64 or higher, so those stay free as well and the worker count follows the masked CPUs. `--lp 2` keeps each SVT worker from auto-sizing to the whole CPU. No `av1an` or `.vpy` required. CRF is always 30 unless `--crf` is set (same as `svt_opus_encoder.py`), so Essential does not apply `--quality medium` / CRF 35 above 1080p.
-4. **Audio Processing**: Audio is extracted, optionally downmixed (with multiple filter fallbacks; skipped globally via `--no-downmix` or per file via a `*nodownmix.mkv` filename tag, with the decision logged in `conv_logs/`), normalized with a two-pass linear constant-gain loudnorm (sample rate restored after loudnorm), and encoded to Opus. AAC/Opus tracks are remuxed directly.
+4. **Audio Processing**: Stereo/mono AAC and Opus tracks are remuxed untouched; `>2ch` AAC/Opus tracks are remuxed when downmix is disabled or downmixed to stereo Opus when downmix is enabled. All other audio tracks run through a zero-temp-FLAC streaming pipeline: layout-aware stereo downmix (`--downmix [nightmode|balanced|standard]`; skipped globally via `--no-downmix` or per file via a `*nodownmix.mkv` tag), two-pass linear loudnorm (`LRA=50`, `dual_mono=true` for mono, `-18.0 LUFS` with downmix / `-23.0 LUFS` without downmix, or skipped with `--no-norm`), single-step 48 kHz `soxr` resample, 24-bit FLAC pipe straight into `opusenc`, and RFC 7845 `OpusHead` Input Sample Rate restoration.
 5. **Remuxing**: Combines using `mkvmerge` (xav video + processed/remuxed audio + source subs/chapters). Font attachments are filtered as described under Subtitle font cleanup; other attachments are copied. The `FONT_CLEAN` lines are written to that file’s log. Track metadata (flags, titles, languages) is restored from the source. Failed files move the source MKV to `failed/` while keeping video intermediates for easy retry resuming.
 
 ## Process workflow
@@ -146,8 +151,8 @@ xav_automation.py [options]
     *   Creates a video intermediate when required (see per-script workflows above).
     *   Encodes the video using `av1an` (or `xav` for `xav_automation.py`).
 4.  **Audio Processing**:
-    *   Remuxes AAC/Opus.
-    *   Normalizes, downmixes (if applicable), and encodes other formats to Opus.
+    *   Remuxes stereo/mono AAC and Opus untouched (and `>2ch` AAC/Opus when downmix is disabled).
+    *   Streams other tracks (plus `>2ch` AAC/Opus when downmixing) through optional layout-aware downmix, two-pass linear loudnorm (unless `--no-norm`), single-step 48 kHz `soxr` resampling, and `opusenc`.
 5.  **Muxing**: Combines the newly encoded video and audio tracks using `mkvmerge`, copying source subtitles, non-font attachments, and chapters. Font attachments are kept when a remaining ASS/SSA track names them. A font that cannot be read is also kept. `--nofontsclean` copies every font. The encode log records `FONT_CLEAN kept`, `dropped`, and `missing` (one line each, names separated by `; `). Synchronization delays, metadata, and languages are preserved.
 6.  **Cleanup**: Moves files to respective folders (`completed/`, `original/`) and deletes temporary working files. On failure, the source goes to `failed/` and intermediates are kept.
 

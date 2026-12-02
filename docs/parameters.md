@@ -4,47 +4,53 @@ This document details the configuration parameters used across the AomEnc, SVT-A
 
 ## Audio Loudness Normalization
 
-All scripts use a two-pass linear constant-gain loudness normalization approach (no dynamic LRA compression). The process measures integrated loudness and true peak, then applies a linear loudnorm pass (`linear=true`) to reach the target LUFS while respecting the true-peak limit.
+All scripts use a zero-temp-FLAC streaming two-pass `ffmpeg loudnorm` pipeline (`linear=true`, constant gain + true-peak ceiling) unless `--no-norm` is passed for a single-pass encode. Pass 1 measures integrated loudness, true peak, LRA, and threshold directly from the source MKV (with `-drc_scale 0` and any active downmix filter applied), and Pass 2 streams lossless 24-bit FLAC (`-compression_level 0 -frame_size 4096 -bits_per_raw_sample 24 -fflags +bitexact`) straight into `opusenc`.
 
-- **Target Integrated Loudness (I)**: `-18.0` LUFS
+- **Target Integrated Loudness (I)**:
+  - **`-18.0` LUFS** when downmixing is active (default)
+  - **`-23.0` LUFS** (EBU R128 film/surround standard) when `--no-downmix` or a `*nodownmix.mkv` filename tag is active
 - **True Peak Ceiling (TP)**: `-1.5` dBTP
-- **Loudness Range (LRA)**: `20.0` LU (set high so loudnorm stays in linear/constant-gain mode; it is not used as a compressor)
+- **Loudness Range (LRA)**: `50.0` LU (FFmpeg's maximum LRA, preventing premature dynamic mode on wide-dynamic-range cinematic mixes)
+- **Mono handling**: `dual_mono=true` is enabled automatically when the encoded output is mono (`1ch`)
+- **Pass 2 reporting**: `loudnorm` Pass 2 summary lines (including measured/output loudness, true peak, and `Linear` vs `Dynamic` normalization type) are captured in `conv_logs/`
 
-These I/TP defaults can be overridden at runtime with `--norm-i` and `--norm-tp`. If the measured source LRA is greater than 20, ffmpeg loudnorm may silently switch to dynamic mode.
+The I/TP defaults can be overridden at runtime with `--norm-i` and `--norm-tp`, or normalization can be disabled completely with `--no-norm`.
 
-loudnorm true-peak analysis uses 4× oversampling (48 kHz → 192 kHz). After the second pass, the FLAC is pinned back to the source track's sample rate (`aformat=sample_fmts=s32:sample_rates=<source>`) so `opusenc` tags Input Sample Rate correctly. Opus still encodes at 48 kHz internally. If the source rate cannot be read, 48000 Hz is used.
+`loudnorm` true-peak analysis internally outputs 192 kHz. The filtergraph resamples once directly to 48 kHz using `aresample=48000:resampler=soxr:precision=28` (when `libsoxr` is built into FFmpeg; otherwise `aresample=48000`) followed by `aformat=sample_fmts=s32:sample_rates=48000`. After `opusenc` finishes, RFC 7845 Section 5.1 `OpusHead` Input Sample Rate and Ogg page 0 CRC-32 are patched when the source sample rate differs from 48000 Hz, so MKV headers still report the original source rate without double resampling.
 
-## Audio Demuxing & Downmixing
+## Audio Streaming & Layout-Aware Downmixing
 
-The audio processing extracts streams using `ffmpeg` (`-drc_scale 0` so decoder DRC is off) and automatically downmixes surround layouts to stereo unless `--no-downmix` is passed or the filename ends with a case-insensitive `nodownmix` tag right before `.mkv` (e.g. `Movie.2016-GROUP.nodownmix.mkv`; the tag is preserved on the output file and the per-file decision is logged in `conv_logs/`). Existing `aac` and `opus` tracks are remuxed without re-encoding.
+Audio tracks are decoded with `-drc_scale 0` (decoder DRC off) and metadata stripped (`-map_metadata -1`, `-fflags +bitexact`, `opusenc --discard-comments --discard-pictures`).
 
-### Downmixing Parameters (Nightmode Dialogue)
+- **Stereo/mono AAC & Opus (`<=2ch`)**: Always remuxed untouched from the source MKV.
+- **Multi-channel AAC & Opus (`>2ch`)**: Remuxed untouched when downmix is disabled (`--no-downmix` or `*nodownmix.mkv`), or downmixed to stereo Opus when downmix is enabled.
+- **All other audio codecs** (DTS, DTS-HD, TrueHD, AC3, E-AC3, FLAC, PCM, etc.): Encoded to Opus VBR.
+- **Track sync & metadata**: Exact start offsets (ms from `mkvmerge -J` `minimum_timestamp`), BCP-47 languages (`language_ietf`), track names, and Matroska flags (`default`, `forced`, `enabled`, `hearing_impaired`, `visual_impaired`, `text_descriptions`, `commentary`, `original`) are passed directly to `mkvmerge` and preserved.
 
-When downmixing, the scripts use a multi-pass fallback system ("Nightmode Dialogue" by Collier/Harrelson) that renormalizes via pan `<` to prevent clipping.
+### Downmix Profiles (`--downmix [MODE]`)
 
-- **5.1 Channel Layouts (6 channels)**
-  Attempts the following filters in order until one succeeds:
-  1. `-af "pan=stereo|FL<FC+0.30*FL+0.30*SL|FR<FC+0.30*FR+0.30*SR"`
-  2. `-af "pan=stereo|FL<FC+0.30*FL+0.30*BL|FR<FC+0.30*FR+0.30*BR"`
-  3. `-af "aformat=ch_layouts=5.1,pan=stereo|FL<FC+0.30*FL+0.30*BL|FR<FC+0.30*FR+0.30*BR"`
-  4. `-af "pan=stereo|c0<c2+0.30*c0+0.30*c4|c1<c2+0.30*c1+0.30*c5"`
-  5. Fallback: `-ac 2`
+Downmixing is enabled by default (skip globally with `--no-downmix` or per file by ending the filename with a case-insensitive `nodownmix` tag right before `.mkv`, e.g. `Movie.2016-GROUP.nodownmix.mkv`). Filters are selected from `ffprobe`'s exact `channel_layout` (distinguishing e.g. `5.1` back `BL/BR` from `5.1(side)` `SL/SR`, plus `5.0`, `6.1`, `6.1(back)`, `6.1(front)`, `7.1`, `7.1(wide)`, `7.1(wide-side)`, `4.0`, `4.1`, `quad`, `3.0`, `3.0(back)`, `3.1`, `2.1`, positional fallbacks for unlabeled 5/6/8ch tracks, and `aresample=ochl=stereo` for exotic layouts) using `pan '<'` renormalization so mixes cannot clip:
 
-- **7.1 Channel Layouts (8 channels)**
-  Attempts the following filters in order until one succeeds:
-  1. `-af "pan=stereo|FL<FC+0.30*FL+0.30*SL+0.30*BL|FR<FC+0.30*FR+0.30*SR+0.30*BR"`
-  2. `-af "pan=stereo|c0<c2+0.30*c0+0.30*c4+0.30*c6|c1<c2+0.30*c1+0.30*c5+0.30*c7"`
-  3. Fallback: `-ac 2`
+- **`nightmode`** *(default)*: Jellyfin NightmodeDialogue (Collier / Harrelson) — `+10.5 dB` center emphasis, LFE dropped (`FL<FC+0.30*FL+0.30*SL` / `BL`, `7.1` adds both `SL` and `BL` at `0.30`).
+- **`balanced`**: Dialogue-forward balanced mix — `+6 dB` center lift while keeping music & ambience fuller (`FL<FC+0.50*FL+0.40*SL` / `BL`, `7.1` uses `0.35` surrounds).
+- **`standard`**: Neutral ITU-R BS.775 / RFC 7845 stereo downmix (`FL<FL+0.707*FC+0.707*SL` / `BL`, `7.1` uses `0.50` surrounds).
 
-### Non-Downmixed Encoding Bitrates (Opus)
-When preserving the original channel layout (no downmixing) or if the source is already stereo/mono, audio is encoded with `opusenc --vbr` at the following bitrates based on channel count:
+### Opus VBR Bitrates (Quality-First)
 
-- **Mono (1 channel)**: `64k`
-- **Stereo (2 channels)**: `128k`
-- **5.1 Surround (6 channels)**: `256k`
-- **7.1 Surround (8 channels)**: `384k`
-- **Other/Uncommon Layouts**: `192k` (fallback default)
-- **Downmixed 5.1/7.1**: `128k` (treated as stereo)
+Audio is encoded with `opusenc --vbr` at ~64 kbps per full-range channel based on the encoded output channel count:
+
+| Output Channels | Typical Layout | Opus VBR Bitrate |
+| :--- | :--- | ---: |
+| 1 | Mono | `64 kbps` |
+| 2 | Stereo (including downmixed surround) | `128 kbps` |
+| 3 | 3.0 / 2.1 | `192 kbps` |
+| 4 | 4.0 / 3.1 / Quad | `256 kbps` |
+| 5 | 5.0 | `320 kbps` |
+| 6 | 5.1 | `320 kbps` |
+| 7 | 6.1 | `384 kbps` |
+| 8 | 7.1 | `448 kbps` |
+
+Fallback for other channel counts: `max(64, min(channels * 64, 512))` kbps.
 
 ## VFR to CFR Conversion
 
