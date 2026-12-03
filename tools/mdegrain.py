@@ -178,6 +178,134 @@ class Tee:
     def isatty(self):
         return any(getattr(f, "isatty", lambda: False)() for f in self.files)
 
+    @property
+    def tty(self):
+        for f in self.files:
+            if getattr(f, "isatty", lambda: False)():
+                return f
+        return None
+
+
+def tty_stream():
+    out = sys.stdout
+    if isinstance(out, Tee):
+        return out.tty
+    return out if getattr(out, "isatty", lambda: False)() else None
+
+
+def format_duration(seconds):
+    secs = max(0, int(round(seconds)))
+    hours, rem = divmod(secs, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+class ProgressLine:
+    """Single-line live progress written to the TTY only (never pollutes conv_logs/)."""
+
+    def __init__(self, label, total):
+        self.label = label
+        self.total = max(0, int(total or 0))
+        self.tty = tty_stream()
+        self.start = time.monotonic()
+        self.last_draw = 0.0
+        self.last_len = 0
+        self._lock = threading.Lock()
+
+    def update(self, done, total=None):
+        if not self.tty:
+            return
+        total = self.total if total is None else max(0, int(total))
+        if total <= 0:
+            return
+        done = max(0, int(done))
+        now = time.monotonic()
+        with self._lock:
+            if done < total and (now - self.last_draw) < 0.25:
+                return
+            elapsed = max(now - self.start, 0.001)
+            fps = done / elapsed
+            pct = min(100.0, 100.0 * done / total)
+            if elapsed >= 0.5 and done < total and fps > 0:
+                eta = format_duration((total - done) / fps)
+            elif done >= total:
+                eta = "00:00"
+            else:
+                eta = "--:--"
+            msg = f"      {self.label}: {pct:5.1f}% ({done}/{total} frames, {fps:.0f} fps, ETA {eta})"
+            pad = max(0, self.last_len - len(msg))
+            try:
+                self.tty.write(f"\r{msg}{' ' * pad}")
+                self.tty.flush()
+            except Exception:
+                return
+            self.last_len = len(msg)
+            self.last_draw = now
+
+    def clear(self):
+        if not self.tty:
+            return
+        with self._lock:
+            if self.last_len:
+                try:
+                    self.tty.write("\r" + " " * self.last_len + "\r")
+                    self.tty.flush()
+                except Exception:
+                    pass
+                self.last_len = 0
+
+
+def safe_path_arg(path):
+    """Avoid leading '-' or '@' being parsed as CLI options or mkvmerge option files."""
+    text = str(path)
+    if text.startswith(("-", "@")):
+        return str(Path(path).resolve())
+    return text
+
+
+def safe_move(src, dest):
+    """Move src to dest without overwriting an existing file (like mv -n)."""
+    src = Path(src)
+    dest = Path(dest)
+    if dest.exists() or dest.is_symlink():
+        raise FileExistsError(f"destination already exists: {dest}")
+    try:
+        os.link(src, dest)
+    except FileExistsError:
+        raise FileExistsError(f"destination already exists: {dest}") from None
+    except OSError:
+        # Cross-device move or filesystem without hardlinks; check again and fall back.
+        if dest.exists() or dest.is_symlink():
+            raise FileExistsError(f"destination already exists: {dest}") from None
+        shutil.move(str(src), str(dest))
+        return
+    try:
+        src.unlink()
+    except OSError as unlink_err:
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError as rollback_err:
+            same_file = False
+            try:
+                same_file = os.path.samefile(src, dest)
+            except OSError:
+                pass
+            if same_file:
+                print(
+                    f"WARNING: both '{src}' and '{dest}' exist as hardlinks to the same file "
+                    f"(unlink failed: {unlink_err}; rollback failed: {rollback_err}); remove one manually.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"WARNING: move rollback failed for '{dest}' ({rollback_err}); "
+                    f"check both '{src}' and '{dest}' manually.",
+                    file=sys.stderr,
+                )
+        raise unlink_err
+
 
 def logical_cpu_count():
     """Visible logical CPUs. An outer taskset or cpuset narrows this."""
@@ -289,16 +417,24 @@ def cpu_plan(reserved=RESERVED_THREADS):
             "allowed": allowed,
             "total": total,
             "mask": mask,
+            "cpus": None,
         }
-    allowed = total - reserved
-    if allowed < 1:
-        allowed = total
-    cpu_list = "0" if allowed == 1 else f"0-{allowed - 1}"
+    try:
+        visible_cpus = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        visible_cpus = list(range(total))
+    if not visible_cpus:
+        visible_cpus = list(range(total))
+    total = len(visible_cpus)
+    allowed_cpus = visible_cpus[:-reserved] if 0 < reserved < total else visible_cpus
+    allowed = len(allowed_cpus)
+    cpu_list = format_cpu_list(allowed_cpus) or "0"
     return {
         "cpu_list": cpu_list,
         "allowed": allowed,
         "total": total,
         "mask": None,
+        "cpus": allowed_cpus,
     }
 
 
@@ -343,18 +479,19 @@ def apply_cpu_plan(plan):
     if sys.platform == "win32":
         apply_windows_affinity(plan["mask"])
         return plan["allowed"]
-    wanted = set(range(plan["allowed"]))
+    wanted = set(plan["cpus"] if plan.get("cpus") is not None else range(plan["allowed"]))
     try:
         os.sched_setaffinity(0, wanted)
     except AttributeError:
-        print("CPU affinity is not available on this platform. Using every logical CPU.")
-        return plan["total"]
+        print("CPU affinity is not available on this platform. Limiting thread counts only.")
+        return plan["allowed"]
     except OSError as exc:
         raise RuntimeError(f"Could not pin CPUs {plan['cpu_list']}: {exc}") from exc
     actual = sorted(os.sched_getaffinity(0))
     if set(actual) != wanted:
         plan["allowed"] = len(actual)
         plan["cpu_list"] = format_cpu_list(actual)
+        plan["cpus"] = actual
     return len(actual)
 
 
@@ -373,9 +510,15 @@ def file_is_usable(path):
 def stop_proc(proc):
     if proc.poll() is not None:
         return
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
+    if sys.platform != "win32":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
         try:
             proc.kill()
         except OSError:
@@ -390,6 +533,24 @@ def stop_proc(proc):
         proc.wait()
 
 
+def run_capture(args):
+    """Run a subprocess in its own session (POSIX) and guarantee termination on interrupt."""
+    kwargs = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+    }
+    if sys.platform != "win32":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(args, **kwargs)
+    try:
+        stdout, _ = proc.communicate()
+    except BaseException:
+        stop_proc(proc)
+        raise
+    return subprocess.CompletedProcess(args, proc.returncode, stdout=stdout, stderr=None)
+
+
 def pipe_output(stream):
     while True:
         chunk = stream.read(256)
@@ -402,13 +563,17 @@ def pipe_output(stream):
 def run_logged(args):
     """Run a command. Its output is teed to the console and the log file."""
     print(f"    - Running: {' '.join(str(a) for a in args)}")
-    proc = subprocess.Popen(
-        args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        bufsize=0, start_new_session=True,
-    )
+    kwargs = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "bufsize": 0,
+    }
+    if sys.platform != "win32":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(args, **kwargs)
     try:
         pipe_output(proc.stdout)
-    except KeyboardInterrupt:
+    except BaseException:
         stop_proc(proc)
         raise
     ret = proc.wait()
@@ -423,7 +588,7 @@ def list_source_mkvs(current_dir):
 
 def mediainfo_json(path):
     # -f so HDR_Format and the original frame rate are present.
-    return run_json(["mediainfo", "--Output=JSON", "-f", str(path)])
+    return run_json(["mediainfo", "--Output=JSON", "-f", safe_path_arg(path)])
 
 
 def video_track(media_info):
@@ -477,7 +642,7 @@ def video_fps(track, source_file=None):
             info = run_json([
                 "ffprobe", "-v", "error", "-select_streams", "v:0",
                 "-show_entries", "stream=avg_frame_rate,r_frame_rate",
-                "-of", "json", str(source_file),
+                "-of", "json", safe_path_arg(source_file),
             ])
             streams = info.get("streams") or []
             if streams:
@@ -654,7 +819,7 @@ def _read_video_packets(source_file, limit):
         "-show_entries", "packet=pts_time,dts_time,duration_time",
         "-read_intervals", f"%+#{limit}",
         "-of", "json",
-        str(source_file),
+        safe_path_arg(source_file),
     ]
     try:
         packets = run_json(interval_cmd).get("packets") or []
@@ -666,7 +831,7 @@ def _read_video_packets(source_file, limit):
         "ffprobe", "-v", "error", "-select_streams", "v:0",
         "-show_entries", "packet=pts_time,dts_time,duration_time",
         "-of", "csv=p=0:nokey=1",
-        str(source_file),
+        safe_path_arg(source_file),
     ]
     try:
         proc = subprocess.Popen(
@@ -830,8 +995,8 @@ def run_handbrake_cfr(source_file, output_file, plan, target_fps):
     print(f"    - HandBrakeCLI CFR: encoder={plan['hb_encoder']} ({plan['label']}), rate {target_fps}")
     args = [
         "HandBrakeCLI",
-        "--input", str(source_file),
-        "--output", str(output_file),
+        "--input", safe_path_arg(source_file),
+        "--output", safe_path_arg(output_file),
         "--cfr",
         "--rate", str(target_fps),
         "--encoder", plan["hb_encoder"],
@@ -857,7 +1022,7 @@ def run_ffmpeg_cfr(source_file, output_file, plan, track, color):
     args = [
         "ffmpeg", "-hide_banner", "-v", "error", "-stats", "-y",
         "-fflags", "+genpts",
-        "-i", str(source_file),
+        "-i", safe_path_arg(source_file),
         "-map", "0:v:0",
         *ffmpeg_codec_args(plan, color),
         "-fps_mode", "cfr",
@@ -869,7 +1034,7 @@ def run_ffmpeg_cfr(source_file, output_file, plan, track, color):
         "-an", "-sn", "-dn",
         "-map_metadata", "-1",
         "-map_chapters", "-1",
-        str(output_file),
+        safe_path_arg(output_file),
     ]
     try:
         run_logged(args)
@@ -1025,7 +1190,7 @@ def ffprobe_color(path):
     info = run_json([
         "ffprobe", "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=color_range,color_space,color_transfer,color_primaries,chroma_location,pix_fmt",
-        "-of", "json", str(path),
+        "-of", "json", safe_path_arg(path),
     ])
     stream = (info.get("streams") or [{}])[0]
     side = {}
@@ -1034,7 +1199,7 @@ def ffprobe_color(path):
             "ffprobe", "-v", "error", "-select_streams", "v:0",
             "-read_intervals", "%+#1",
             "-show_frames", "-show_entries", "frame=chroma_location:frame_side_data",
-            "-of", "json", str(path),
+            "-of", "json", safe_path_arg(path),
         ])
     except (subprocess.CalledProcessError, json.JSONDecodeError, TypeError, ValueError):
         frames = {}
@@ -1244,7 +1409,7 @@ def ffprobe_pix_fmt(path):
     try:
         info = run_json([
             "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=pix_fmt", "-of", "json", str(path),
+            "-show_entries", "stream=pix_fmt", "-of", "json", safe_path_arg(path),
         ])
         return str((info.get("streams") or [{}])[0].get("pix_fmt") or "").lower()
     except (subprocess.CalledProcessError, json.JSONDecodeError, TypeError, ValueError, IndexError):
@@ -1364,7 +1529,7 @@ def build_degrain(path, cachefile, thsad, threads, track, color, ffms2_fps=None)
 
 def encode(out, tmp_video, plan, color):
     args = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-stats", "-y",
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
         "-f", "yuv4mpegpipe", "-i", "-",
         "-map", "0:v:0",
         *ffmpeg_codec_args(plan, color),
@@ -1381,28 +1546,28 @@ def encode(out, tmp_video, plan, color):
         value = color["names"].get(key)
         if value:
             args += [opt, value]
-    args += ["-map_metadata", "-1", "-map_chapters", "-1", str(tmp_video)]
+    args += ["-map_metadata", "-1", "-map_chapters", "-1", safe_path_arg(tmp_video)]
     print(f"    - ffmpeg: {' '.join(args)}")
 
-    # Own session: Ctrl+C in the terminal only reaches this script, not ffmpeg.
-    proc = subprocess.Popen(
-        args, stdin=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
-        start_new_session=True,
-    )
+    # Own session (POSIX): Ctrl+C in the terminal only reaches this script, not ffmpeg.
+    kwargs = {"stdin": subprocess.PIPE, "stderr": subprocess.PIPE, "bufsize": 0}
+    if sys.platform != "win32":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(args, **kwargs)
+    progress = ProgressLine("Denoise encode", out.num_frames)
 
     def pump():
-        while True:
-            chunk = proc.stderr.read(256)
-            if not chunk:
-                break
-            sys.stdout.write(chunk.decode("utf-8", errors="replace"))
-            sys.stdout.flush()
+        for raw in iter(proc.stderr.readline, b""):
+            text = raw.decode("utf-8", errors="replace").rstrip()
+            if text:
+                progress.clear()
+                print(f"      {text}")
 
     feed_error = []
 
     def feed():
         try:
-            out.output(proc.stdin, y4m=True)
+            out.output(proc.stdin, y4m=True, progress_update=progress.update)
             proc.stdin.close()
         except BaseException as exc:
             feed_error.append(exc)
@@ -1415,19 +1580,20 @@ def encode(out, tmp_video, plan, color):
     try:
         while feeder.is_alive():
             feeder.join(0.5)  # short waits so Ctrl+C is handled right away
-    except KeyboardInterrupt:
+        if feed_error:
+            stop_proc(proc)
+            reader.join(5)
+            raise feed_error[0]
+        ret = proc.wait()
+        reader.join()
+    except BaseException:
         stop_proc(proc)
         feeder.join(10)
         reader.join(5)
         raise
-    if feed_error:
-        stop_proc(proc)
-        reader.join(5)
-        raise feed_error[0]
-    ret = proc.wait()
-    reader.join()
-    elapsed = time.monotonic() - start
-    print()
+    finally:
+        progress.clear()
+    elapsed = max(time.monotonic() - start, 0.001)
     if ret != 0:
         raise RuntimeError(f"ffmpeg exited with code {ret}")
     return elapsed
@@ -1438,7 +1604,7 @@ def remux(dest, tmp_video, source, src_vtrack, color):
     lang = props.get("language_ietf") or props.get("language") or "und"
     default_flag = "yes" if props.get("default_track", True) else "no"
     args = [
-        "mkvmerge", "-o", str(dest),
+        "mkvmerge", "-o", safe_path_arg(dest),
         "--title", "",
         "--language", f"0:{lang}",
         "--track-name", "0:",
@@ -1451,11 +1617,11 @@ def remux(dest, tmp_video, source, src_vtrack, color):
     for flag, value in color["mux"].items():
         args += [flag, f"0:{value}"]
     args += [
-        "--no-global-tags", "--no-track-tags", "--no-chapters", str(tmp_video),
-        "--no-video", str(source),
+        "--no-global-tags", "--no-track-tags", "--no-chapters", safe_path_arg(tmp_video),
+        "--no-video", safe_path_arg(source),
     ]
     print(f"    - mkvmerge: {' '.join(str(a) for a in args)}")
-    res = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    res = run_capture(args)
     for line in res.stdout.splitlines():
         if not line.startswith("Progress:"):
             print(f"      {line}")
@@ -1466,23 +1632,30 @@ def remux(dest, tmp_video, source, src_vtrack, color):
 def feed_clip(clip, args, label):
     """Pipe a VapourSynth clip as Y4M into a tool. Returns (exit code, output lines)."""
     print(f"    - {label}: {' '.join(str(a) for a in args)}")
-    proc = subprocess.Popen(
-        args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        bufsize=0, start_new_session=True,
-    )
+    kwargs = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "bufsize": 0,
+    }
+    if sys.platform != "win32":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(args, **kwargs)
+    progress = ProgressLine(label, clip.num_frames)
     lines = []
 
     def pump():
         for raw in iter(proc.stdout.readline, b""):
             text = raw.decode("utf-8", errors="replace").rstrip()
             lines.append(text)
+            progress.clear()
             print(f"      {text}")
 
     feed_error = []
 
     def feed():
         try:
-            clip.output(proc.stdin, y4m=True)
+            clip.output(proc.stdin, y4m=True, progress_update=progress.update)
             proc.stdin.close()
         except BaseException as exc:
             feed_error.append(exc)
@@ -1494,21 +1667,23 @@ def feed_clip(clip, args, label):
     try:
         while feeder.is_alive():
             feeder.join(0.5)
-    except KeyboardInterrupt:
+        if feed_error:
+            if isinstance(feed_error[0], (BrokenPipeError, OSError)):
+                ret = proc.wait()
+                reader.join(5)
+                raise RuntimeError(f"{args[0]} stopped reading the frames (exit code {ret})")
+            stop_proc(proc)
+            reader.join(5)
+            raise feed_error[0]
+        ret = proc.wait()
+        reader.join()
+    except BaseException:
         stop_proc(proc)
         feeder.join(10)
         reader.join(5)
         raise
-    if feed_error:
-        if isinstance(feed_error[0], (BrokenPipeError, OSError)):
-            ret = proc.wait()
-            reader.join(5)
-            raise RuntimeError(f"{args[0]} stopped reading the frames (exit code {ret})")
-        stop_proc(proc)
-        reader.join(5)
-        raise feed_error[0]
-    ret = proc.wait()
-    reader.join()
+    finally:
+        progress.clear()
     return ret, lines
 
 
@@ -1526,23 +1701,23 @@ def measure_grain_table(mode, grainy, denoised_file, table_out, scd_out, threads
     n_frames = grainy.num_frames
     if mode == "pair":
         args = [
-            FG_TOOL, "--source", "-", "--target", str(denoised_file), "--table", str(table_out),
+            FG_TOOL, "--source", "-", "--target", safe_path_arg(denoised_file), "--table", safe_path_arg(table_out),
             "--table-events", "per-frame",
             "--jobs", str(max(1, min(FG_MAX_JOBS, threads))),
         ]
     else:
         # Scene cuts from the denoised encode (same frames); no periodic keyframes, so
         # the automatic analysis only restarts at real cuts.
-        run_logged([SCD_TOOL, str(denoised_file), str(scd_out), "--keyint", "0"])
+        run_logged([SCD_TOOL, safe_path_arg(denoised_file), safe_path_arg(scd_out), "--keyint", "0"])
         if not file_is_usable(scd_out):
             raise RuntimeError(f"{SCD_TOOL} wrote no scene list")
         args = [
-            FG_TOOL, "--source", "-", "--table", str(table_out),
+            FG_TOOL, "--source", "-", "--table", safe_path_arg(table_out),
             "--strength", "-1", "--keyframes", f"@{scd_out}",
         ]
     start = time.monotonic()
     ret, lines = feed_clip(grainy, args, f"Grain table ({mode})")
-    elapsed = time.monotonic() - start
+    elapsed = max(time.monotonic() - start, 0.001)
     if ret != 0:
         raise RuntimeError(f"{FG_TOOL} exited with code {ret}")
     processed = None
@@ -1559,13 +1734,13 @@ def measure_grain_table(mode, grainy, denoised_file, table_out, scd_out, threads
         entries = sum(1 for line in handle if line.startswith("E "))
     if header != "filmgrn1" or entries != n_frames:
         raise RuntimeError(f"table has {entries} entries for {n_frames} frames (header '{header}')")
-    print(f"    - Grain table: {entries} per-frame entries in {elapsed:.0f} s ({n_frames / max(elapsed, 0.001):.1f} fps)")
+    print(f"    - Grain table: {entries} per-frame entries in {format_duration(elapsed)} ({n_frames / elapsed:.1f} fps)")
 
 
 def count_video_packets(path):
     info = run_json([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
-        "-show_entries", "stream=nb_read_packets", "-of", "json", str(path),
+        "-show_entries", "stream=nb_read_packets", "-of", "json", safe_path_arg(path),
     ])
     return int(info["streams"][0]["nb_read_packets"])
 
@@ -1597,10 +1772,16 @@ def process_file(file_path, thsad, threads, grain_table=DEFAULT_GRAIN_TABLE):
     table_tmp = file_path.with_name(f".{file_path.stem}.mdeg-tmp{TABLE_SUFFIX}")
     scd_tmp = file_path.with_name(f".{file_path.stem}.mdeg-scd.cfg")
     table_dest = DIR_COMPLETED / f"{file_path.stem}{TABLE_SUFFIX}"
+    completed_dest = DIR_COMPLETED / file_path.name
+    original_dest = DIR_ORIGINAL / file_path.name
+    dests = (completed_dest, original_dest)
     temps = [tmp_video, ffindex, muxed, cfr_file, table_tmp, scd_tmp]
     denoise_path = file_path
     try:
         print(f"Analyzing file: {file_path.resolve()}")
+        for dest in dests:
+            if dest.exists() or dest.is_symlink():
+                raise FileExistsError(f"destination already exists: {dest}")
         media_info = mediainfo_json(file_path)
         track = video_track(media_info)
         if not track:
@@ -1618,7 +1799,7 @@ def process_file(file_path, thsad, threads, grain_table=DEFAULT_GRAIN_TABLE):
         print(f"    - Encoder: {plan['label']}")
         is_vfr, target_cfr_fps = detect_vfr(media_info)
         probed, side = ffprobe_color(file_path)
-        src_id = run_json(["mkvmerge", "-J", str(file_path)])
+        src_id = run_json(["mkvmerge", "-J", safe_path_arg(file_path)])
         src_vtrack = mkv_video_track(src_id)
         color = resolve_color(src_vtrack.get("properties") or {}, probed, side, track, output_bits=plan["bit_depth"])
         src_fmt = (probed.get("pix_fmt") or ffprobe_pix_fmt(file_path) or "unknown").lower()
@@ -1653,14 +1834,14 @@ def process_file(file_path, thsad, threads, grain_table=DEFAULT_GRAIN_TABLE):
         elapsed = encode(out, tmp_video, plan, color)
         print(
             f"    - Denoise speed: {out.num_frames / elapsed:.1f} fps "
-            f"({out.num_frames} frames in {elapsed:.0f} s)"
+            f"({out.num_frames} frames in {format_duration(elapsed)})"
         )
 
         print("Remuxing with mkvmerge...")
         remux(muxed, tmp_video, file_path, src_vtrack, color)
 
         print("Checking output...")
-        out_id = run_json(["mkvmerge", "-J", str(muxed)])
+        out_id = run_json(["mkvmerge", "-J", safe_path_arg(muxed)])
         out_frames = count_video_packets(muxed)
         if ffms2_fps is not None:
             src_frames = count_video_packets(file_path)
@@ -1721,11 +1902,18 @@ def process_file(file_path, thsad, threads, grain_table=DEFAULT_GRAIN_TABLE):
                     table_tmp.unlink(missing_ok=True)
 
         print("Moving files to final destinations...")
-        shutil.move(str(file_path), DIR_ORIGINAL / file_path.name)
-        shutil.move(str(muxed), DIR_COMPLETED / file_path.name)
+        for dest in dests:
+            if dest.exists() or dest.is_symlink():
+                raise FileExistsError(f"destination already exists: {dest}")
+        safe_move(muxed, completed_dest)
+        safe_move(file_path, original_dest)
         if have_table:
-            shutil.move(str(table_tmp), table_dest)
-            print(f"    - Grain table: {table_dest}")
+            table_dest.unlink(missing_ok=True)
+            try:
+                safe_move(table_tmp, table_dest)
+                print(f"    - Grain table: {table_dest}")
+            except OSError as exc:
+                print(f"    - WARNING: could not move {table_tmp.name} to {table_dest}: {exc}", file=sys.stderr)
         elif table_dest.exists():
             # A table from an earlier run would no longer match this denoised file.
             table_dest.unlink()
@@ -1857,8 +2045,11 @@ def main(thsad, reserved_threads, grain_table=DEFAULT_GRAIN_TABLE):
         folder.mkdir(exist_ok=True, parents=True)
     print(f"mdegrain: thsad={thsad}, grain table: {grain_table}, CPU affinity {affinity_log_line(plan)} ({threads} threads)")
 
+    any_failed = False
+    unmoved = set()
+
     while True:
-        files = list_source_mkvs(current_dir)
+        files = [f for f in list_source_mkvs(current_dir) if f.resolve() not in unmoved]
         if not files:
             print("No more .mkv files found to process in the current directory. The script will now exit.")
             break
@@ -1896,12 +2087,21 @@ def main(thsad, reserved_threads, grain_table=DEFAULT_GRAIN_TABLE):
                 print(f"\nTotal runtime for this file: {runtime}")
                 sys.stdout, sys.stderr = console_out, console_err
         if failed:
+            any_failed = True
             if file_path.exists():
-                shutil.move(str(file_path), DIR_FAILED / file_path.name)
-                console_err.write(f"Moved to {DIR_FAILED / file_path.name}\n")
+                failed_dest = DIR_FAILED / file_path.name
+                try:
+                    safe_move(file_path, failed_dest)
+                    console_err.write(f"Moved to {failed_dest}\n")
+                except OSError as exc:
+                    unmoved.add(file_path.resolve())
+                    console_err.write(f"ERROR: Could not move '{file_path.name}': {exc}. Left in place.\n")
             console_err.write(f"File: {file_path.name}\nLog: {log_file_path}\nRuntime: {runtime}\n")
         else:
             console_out.write(f"File: {file_path.name}\nLog: {log_file_path}\nRuntime: {runtime}\n")
+
+    if any_failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
@@ -2024,6 +2224,8 @@ thsad guide: 150 = light, 250 = default, 350 = strong (thsadc is thsad // 2)""",
     parser.add_argument("--check", action="store_true",
                         help="Show the CPU plan and check required programs and VapourSynth plugins, then exit. Does not encode.")
     args = parser.parse_args()
+    if args.reserve_threads < 0:
+        parser.error("--reserve-threads must be >= 0")
     chosen = []
     if args.low:
         chosen.append("--low")

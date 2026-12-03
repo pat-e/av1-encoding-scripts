@@ -35,6 +35,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -108,6 +109,29 @@ class Tee:
                 f.flush()
             except Exception:
                 pass
+
+    @property
+    def tty(self):
+        for f in self.files:
+            if getattr(f, "isatty", lambda: False)():
+                return f
+        return None
+
+
+def tty_stream():
+    out = sys.stdout
+    if isinstance(out, Tee):
+        return out.tty
+    return out if getattr(out, "isatty", lambda: False)() else None
+
+
+def format_duration(seconds):
+    secs = max(0, int(round(seconds)))
+    hours, rem = divmod(secs, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
 
 
 def logical_cpu_count():
@@ -691,6 +715,10 @@ def decode_grain(path, n_frames, label, threads=1):
     print(f"    - {label} decode: {' '.join(args)}")
     frames = []
     shift = scaling = None
+    tty = tty_stream()
+    start = time.monotonic()
+    last_draw = 0.0
+    last_len = 0
     kwargs = {"stdout": subprocess.PIPE, "text": True}
     if sys.platform != "win32":
         kwargs["start_new_session"] = True
@@ -703,6 +731,25 @@ def decode_grain(path, n_frames, label, threads=1):
                     shift = scaling = None
                 elif line == "[/FRAME]":
                     frames.append((shift, scaling) if shift is not None else None)
+                    done = len(frames)
+                    if tty and n_frames > 0 and ((done & 31) == 0 or done == n_frames):
+                        now = time.monotonic()
+                        if now - last_draw >= 0.25 or done == n_frames:
+                            elapsed = max(now - start, 0.001)
+                            fps = done / elapsed
+                            pct = min(100.0, 100.0 * done / n_frames)
+                            if elapsed >= 0.5 and done < n_frames and fps > 0:
+                                eta = format_duration((n_frames - done) / fps)
+                            elif done >= n_frames:
+                                eta = "00:00"
+                            else:
+                                eta = "--:--"
+                            msg = f"      {label} decode: {pct:5.1f}% ({done}/{n_frames} frames, {fps:.0f} fps, ETA {eta})"
+                            pad = max(0, last_len - len(msg))
+                            tty.write(f"\r{msg}{' ' * pad}")
+                            tty.flush()
+                            last_len = len(msg)
+                            last_draw = now
                 elif line.startswith("scaling_shift="):
                     shift = int(line.split("=", 1)[1])
                 elif line.startswith("y_points_scaling="):
@@ -711,12 +758,18 @@ def decode_grain(path, n_frames, label, threads=1):
         except BaseException:
             stop_proc(proc)
             raise
+        finally:
+            if tty and last_len:
+                tty.write("\r" + " " * last_len + "\r")
+                tty.flush()
         err.seek(0)
         err_text = err.read().strip()
+    elapsed = max(time.monotonic() - start, 0.001)
     if ret != 0:
         raise RuntimeError(f"{label} decode failed (ffprobe exit {ret}): {err_text[-400:]}")
     if len(frames) != n_frames:
         raise RuntimeError(f"{label} decode returned {len(frames)} frames, expected {n_frames}")
+    print(f"    - {label} decode: {n_frames} frames in {format_duration(elapsed)} ({n_frames / elapsed:.1f} fps)")
     return frames
 
 
