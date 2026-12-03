@@ -51,6 +51,8 @@ TABLE_HEADER = "filmgrn1"
 TICKS_PER_SECOND = 10_000_000  # AV1 film grain table timestamps
 OPEN_END = 9223372036854775807  # last table entry stays open, like grav1synth/libaom write it
 PROBE_BASE = 255  # probe ids are written as three luma scaling values 1..255
+RESERVED_THREADS = 2  # leave the last N logical CPUs free, matching mdegrain.py / xav_automation.py
+DAV1D_MAX_FRAME_DELAY = 16
 INTERRUPTED = False
 
 # mkvmerge -J property -> mkvmerge CLI flag name
@@ -106,6 +108,190 @@ class Tee:
                 f.flush()
             except Exception:
                 pass
+
+
+def logical_cpu_count():
+    """Visible logical CPUs. An outer taskset or cpuset narrows this."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        pass
+    if sys.platform == "win32":
+        total = windows_active_processor_count()
+        if total:
+            return total
+    return os.cpu_count() or 1
+
+
+def mask_reserving_high_cpus(system_mask, reserved):
+    """Clear the highest `reserved` set bits. Too large a reserve keeps the mask."""
+    system_mask = int(system_mask)
+    reserved = max(0, int(reserved))
+    if system_mask <= 0 or reserved <= 0:
+        return system_mask
+    bits = [i for i in range(system_mask.bit_length()) if system_mask & (1 << i)]
+    if reserved >= len(bits):
+        return system_mask
+    mask = 0
+    for bit in bits[:-reserved]:
+        mask |= 1 << bit
+    return mask
+
+
+def format_cpu_list(cpus):
+    cpus = sorted(int(cpu) for cpu in cpus)
+    if not cpus:
+        return ""
+    ranges = []
+    start = prev = cpus[0]
+    for cpu in cpus[1:]:
+        if cpu == prev + 1:
+            prev = cpu
+            continue
+        ranges.append(str(start) if start == prev else f"{start}-{prev}")
+        start = prev = cpu
+    ranges.append(str(start) if start == prev else f"{start}-{prev}")
+    return ",".join(ranges)
+
+
+def cpus_from_mask(mask):
+    mask = int(mask)
+    return [i for i in range(mask.bit_length()) if mask & (1 << i)]
+
+
+def windows_active_processor_count():
+    """All logical CPUs, including ones outside this process's processor group."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetActiveProcessorCount.argtypes = [wintypes.WORD]
+    kernel32.GetActiveProcessorCount.restype = wintypes.DWORD
+    return int(kernel32.GetActiveProcessorCount(0xFFFF))  # ALL_PROCESSOR_GROUPS
+
+
+def windows_process_affinity_mask():
+    """This process's affinity in its primary group. 0 if the query fails.
+
+    One mask is at most 64 bits. On Windows 11 and Server 2022 a machine with
+    more than 64 logical CPUs still reports only that group here.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessAffinityMask.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    kernel32.GetProcessAffinityMask.restype = wintypes.BOOL
+    process_mask = ctypes.c_size_t()
+    system_mask = ctypes.c_size_t()
+    if not kernel32.GetProcessAffinityMask(
+        kernel32.GetCurrentProcess(),
+        ctypes.byref(process_mask),
+        ctypes.byref(system_mask),
+    ):
+        return 0
+    return int(process_mask.value or system_mask.value)
+
+
+def cpu_plan(reserved=RESERVED_THREADS):
+    """CPU list and counts. Same rule as mdegrain.py and xav_automation.xav_cpu_plan.
+
+    The last `reserved` logical CPUs stay free. Too few CPUs -> use all of the
+    pinnable set rather than an empty affinity set. On Windows the pinnable
+    set is one processor group (the process affinity mask).
+    """
+    total = max(1, logical_cpu_count())
+    reserved = max(0, int(reserved))
+    if sys.platform == "win32":
+        visible = windows_process_affinity_mask()
+        if not visible:
+            pinnable = min(total, 64)
+            visible = (1 << pinnable) - 1
+        mask = mask_reserving_high_cpus(visible, reserved)
+        allowed = mask.bit_count() or 1
+        cpu_list = format_cpu_list(cpus_from_mask(mask)) or "0"
+        return {
+            "cpu_list": cpu_list,
+            "allowed": allowed,
+            "total": total,
+            "mask": mask,
+            "cpus": None,
+        }
+    try:
+        visible_cpus = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        visible_cpus = list(range(total))
+    if not visible_cpus:
+        visible_cpus = list(range(total))
+    total = len(visible_cpus)
+    allowed_cpus = visible_cpus[:-reserved] if 0 < reserved < total else visible_cpus
+    allowed = len(allowed_cpus)
+    cpu_list = format_cpu_list(allowed_cpus) or "0"
+    return {
+        "cpu_list": cpu_list,
+        "allowed": allowed,
+        "total": total,
+        "mask": None,
+        "cpus": allowed_cpus,
+    }
+
+
+def affinity_log_line(plan):
+    total = plan["total"]
+    allowed = plan["allowed"]
+    left = total - allowed
+    if sys.platform == "win32":
+        return (
+            f"Windows CPUs {plan['cpu_list']} "
+            f"({total} logical CPUs, {allowed} allowed, {left} left free)"
+        )
+    return (
+        f"taskset -c {plan['cpu_list']}  "
+        f"({total} logical CPUs, last {left} reserved)"
+    )
+
+
+def apply_windows_affinity(mask):
+    """Pin this process. Later children, including ffprobe, inherit the mask."""
+    import ctypes
+    from ctypes import wintypes
+
+    if not mask:
+        raise RuntimeError("Windows affinity mask is empty.")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
+    kernel32.SetProcessAffinityMask.restype = wintypes.BOOL
+    if not kernel32.SetProcessAffinityMask(
+        kernel32.GetCurrentProcess(), ctypes.c_size_t(int(mask))
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def apply_cpu_plan(plan):
+    """Pin this process to the plan. Children (ffprobe, grav1synth, mkvmerge) inherit."""
+    if sys.platform == "win32":
+        apply_windows_affinity(plan["mask"])
+        return plan["allowed"]
+    wanted = set(plan["cpus"] if plan.get("cpus") is not None else range(plan["allowed"]))
+    try:
+        os.sched_setaffinity(0, wanted)
+    except AttributeError:
+        print("CPU affinity is not available on this platform. Limiting decoder threads only.")
+        return plan["allowed"]
+    except OSError as exc:
+        raise RuntimeError(f"Could not pin CPUs {plan['cpu_list']}: {exc}") from exc
+    actual = sorted(os.sched_getaffinity(0))
+    if set(actual) != wanted:
+        plan["allowed"] = len(actual)
+        plan["cpu_list"] = format_cpu_list(actual)
+        plan["cpus"] = actual
+    return len(actual)
 
 
 def safe_path_arg(path):
@@ -492,11 +678,14 @@ def write_grain_table(path, payloads, tick, silent):
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def decode_grain(path, n_frames, label):
+def decode_grain(path, n_frames, label, threads=1):
     """Decode with libdav1d (grain exported, not drawn): per displayed frame
     (scaling_shift, luma scaling values), or None when the frame has no grain data."""
+    threads = max(1, int(threads))
     args = [
-        "ffprobe", "-v", "error", "-export_side_data", "film_grain", "-c:v", "libdav1d",
+        "ffprobe", "-v", "error", "-c:v", "libdav1d", "-threads", str(threads),
+        *(["-max_frame_delay", str(min(threads, DAV1D_MAX_FRAME_DELAY))] if threads > 1 else []),
+        "-export_side_data", "film_grain",
         "-select_streams", "V:0", "-show_frames", "-i", safe_path_arg(path),
     ]
     print(f"    - {label} decode: {' '.join(args)}")
@@ -531,10 +720,10 @@ def decode_grain(path, n_frames, label):
     return frames
 
 
-def read_probe_ids(path, n_frames):
+def read_probe_ids(path, n_frames, threads=1):
     """The probe id (table slot) each displayed frame got from grav1synth."""
     ids = []
-    for frame in decode_grain(path, n_frames, "Calibration"):
+    for frame in decode_grain(path, n_frames, "Calibration", threads=threads):
         values = frame[1] if frame else None
         if values and len(values) == 3 and all(1 <= v <= PROBE_BASE for v in values):
             hi, mid, lo = (v - 1 for v in values)
@@ -547,10 +736,10 @@ def read_probe_ids(path, n_frames):
     return ids
 
 
-def verify_applied(path, n_frames, expected):
+def verify_applied(path, n_frames, expected, threads=1):
     """Check that every displayed frame got the grain the calibration predicted."""
     wrong = []
-    for i, frame in enumerate(decode_grain(path, n_frames, "Verify")):
+    for i, frame in enumerate(decode_grain(path, n_frames, "Verify", threads=threads)):
         got = 0.0
         if frame and frame[1]:
             got = max(frame[1]) / (1 << frame[0])
@@ -698,7 +887,7 @@ def check_av1_source(src_id):
     return videos, None
 
 
-def calibrated_table(table_path, events, n_frames, tick, probe_tbl, final_tbl, apply):
+def calibrated_table(table_path, events, n_frames, tick, probe_tbl, final_tbl, apply, threads=1):
     """Write final_tbl: the measured table reordered into grav1synth's decode order.
 
     apply(table, label) runs grav1synth with that table and returns the probe output.
@@ -712,7 +901,7 @@ def calibrated_table(table_path, events, n_frames, tick, probe_tbl, final_tbl, a
     write_grain_table(probe_tbl, [probe_payload(template, i) for i in range(n_frames)], tick, silent)
     probe_mkv = apply(probe_tbl, "calibration probe")
     try:
-        slot_of_frame = read_probe_ids(probe_mkv, n_frames)
+        slot_of_frame = read_probe_ids(probe_mkv, n_frames, threads=threads)
     finally:
         probe_mkv.unlink(missing_ok=True)
     final, stats = reorder_for_decode_order(payloads, slot_of_frame)
@@ -730,7 +919,7 @@ def calibrated_table(table_path, events, n_frames, tick, probe_tbl, final_tbl, a
     return [luma_strength(final[slot]) for slot in slot_of_frame]
 
 
-def process_file(file_path, grain_args, src_id=None, table_path=None, replace=False, require_table=False):
+def process_file(file_path, grain_args, src_id=None, table_path=None, replace=False, require_table=False, threads=1):
     vid_tmp = file_path.with_name(f".{file_path.stem}.grain-vid.mkv")
     grained_tmp = file_path.with_name(f".{file_path.stem}.grain-tmp.mkv")
     mux_tmp = file_path.with_name(f".{file_path.stem}.grain-mux.mkv")
@@ -793,9 +982,10 @@ def process_file(file_path, grain_args, src_id=None, table_path=None, replace=Fa
             expected = calibrated_table(
                 table_path, events, n_frames, tick, probe_tbl, final_tbl,
                 lambda tbl, label: apply(["--grain", safe_path_arg(tbl)], probe_mkv, label),
+                threads=threads,
             )
             apply(["--grain", safe_path_arg(final_tbl)], grained_tmp, "measured grain table")
-            verify_applied(grained_tmp, n_frames, expected)
+            verify_applied(grained_tmp, n_frames, expected, threads=threads)
         else:
             apply(grain_args, grained_tmp, " ".join(grain_args))
 
@@ -914,8 +1104,10 @@ def move_table_with(table_path, folder, console):
         console.write(f"ERROR: Could not move '{table_path.name}': {e}. Left in place.\n")
 
 
-def main(grain_args, replace=False, table_mode="auto", fallback_label=None):
+def main(grain_args, replace=False, table_mode="auto", fallback_label=None, reserved_threads=RESERVED_THREADS):
     signal.signal(signal.SIGINT, on_sigint)
+    plan = cpu_plan(reserved_threads)
+    threads = apply_cpu_plan(plan)
     check_tools()
 
     current_dir = Path(".")
@@ -935,6 +1127,7 @@ def main(grain_args, replace=False, table_mode="auto", fallback_label=None):
         print(f"av1grain: grain tables only (<name>{TABLE_SUFFIX} next to each MKV){replace_note}")
     else:
         print(f"av1grain: <name>{TABLE_SUFFIX} next to an MKV wins; without a table: {' '.join(grain_args)}{replace_note}")
+    print(f"CPU affinity: {affinity_log_line(plan)} ({threads} decode threads)")
 
     any_failed = False
     unmoved = set()
@@ -1012,7 +1205,7 @@ def main(grain_args, replace=False, table_mode="auto", fallback_label=None):
                 else:
                     print(f"Grain: {' '.join(grain_args)} (no {file_path.stem}{TABLE_SUFFIX} found)")
                 process_file(file_path, grain_args, src_id=src_id, table_path=table_path,
-                             replace=replace, require_table=(table_mode == "only"))
+                             replace=replace, require_table=(table_mode == "only"), threads=threads)
             except KeyboardInterrupt:
                 print("\nInterrupted. File left in place, temp files removed.")
                 sys.stdout, sys.stderr = console_out, console_err
@@ -1077,8 +1270,12 @@ table's frame count must match the movie. The used table moves with the input
   --tables-only     MKVs without a table go to failed/
   --ignore-tables   never use tables
 
---check reports grav1synth, mkvmerge, ffprobe and libdav1d, then exits.
-It does not apply grain. grav1synth is at https://github.com/rust-av/grav1synth.""",
+--check reports the CPU plan, grav1synth, mkvmerge, ffprobe and libdav1d, then exits.
+It does not apply grain. grav1synth is at https://github.com/rust-av/grav1synth.
+
+CPU pin matches mdegrain.py and xav_automation.py: counts logical CPUs and leaves
+the last --reserve-threads (default 2) free, so a 32-thread CPU runs on CPUs 0-29.
+libdav1d calibration and verify decodes use those allowed threads.""",
         epilog="""\
 examples:
   av1grain.py --check
@@ -1121,6 +1318,9 @@ examples:
   av1grain.py --tables-only
       apply only measured tables; MKVs without <name>.tbl go to failed/
 
+  av1grain.py --reserve-threads 4
+      leave the last 4 logical CPUs free (default = 2; 32 threads -> CPUs 0-27)
+
 Av1an --photon-noise N  ->  --iso N*100   (4 -> 400, 8 -> 800, 12 -> 1200, 16 -> 1600)
 
 presets: Super8, MaxMid, 16mm, Classic35, Modern35
@@ -1140,11 +1340,26 @@ see also: grav1synth presets""",
                    help=f"apply only <name>{TABLE_SUFFIX} grain tables; MKVs without one go to failed/")
     t.add_argument("--ignore-tables", action="store_true",
                    help=f"never use <name>{TABLE_SUFFIX} grain tables; always --iso/--preset")
+    parser.add_argument(
+        "--reserve-threads",
+        type=int,
+        default=RESERVED_THREADS,
+        metavar="N",
+        help=(
+            "Logical CPUs at the high end that av1grain and its child processes must not use "
+            f"(default: {RESERVED_THREADS}; 32 threads -> CPUs 0-29). "
+            "Same reservation as mdegrain.py and xav_automation.py. "
+            "libdav1d calibration and verify decodes use the CPUs that remain."
+        ),
+    )
     parser.add_argument("--check", action="store_true",
-                        help="Check required programs, then exit. Does not apply grain. "
+                        help="Show the CPU plan and check required programs, then exit. Does not apply grain. "
                              f"Prints {GRAV1SYNTH_URL} when grav1synth is missing.")
     a = parser.parse_args()
+    if a.reserve_threads < 0:
+        parser.error("--reserve-threads must be >= 0")
     if a.check:
+        print(f"CPU plan: {affinity_log_line(cpu_plan(a.reserve_threads))}")
         check_tools(report_only=True)
         sys.exit(0)
     if a.iso is not None and a.iso < 1:
@@ -1161,4 +1376,4 @@ see also: grav1synth presets""",
         grain.append("--chroma")
     label = " ".join(grain) if explicit else f"the default --preset {DEFAULT_PRESET}"
     mode = "only" if a.tables_only else "ignore" if a.ignore_tables else "auto"
-    main(grain, replace=a.replace, table_mode=mode, fallback_label=label)
+    main(grain, replace=a.replace, table_mode=mode, fallback_label=label, reserved_threads=a.reserve_threads)

@@ -97,7 +97,9 @@ To avoid libavformat/grav1synth dropping attachments, turning cover art into a s
 
 A file that already has grain goes to `failed/` unless you pass `--replace`.
 
-There is no CPU pin. Applying grain does not re-encode.
+### CPU
+
+Same reservation as `mdegrain.py` and `xav_automation.py`: counts logical CPUs and leaves the last `--reserve-threads` free (default 2, so a 32-thread CPU runs on CPUs 0–29). The affinity mask is set on the script process so `ffprobe`, `grav1synth`, and `mkvmerge` all inherit it. When applying measured grain tables, `ffprobe`'s `libdav1d` calibration and verify decodes run multi-threaded using the allowed CPUs (`-threads <allowed> -max_frame_delay <min(allowed, 16)>`) instead of `ffprobe`'s single-threaded default. `--reserve-threads 0` uses every pinnable CPU.
 
 ### Strength & Presets
 
@@ -165,6 +167,7 @@ av1grain.py --preset 16mm
 av1grain.py --iso 400 --replace
 av1grain.py --tables-only
 av1grain.py --preset 16mm --ignore-tables
+av1grain.py --reserve-threads 4
 ```
 
 ## `nodownmix-apply.py`
