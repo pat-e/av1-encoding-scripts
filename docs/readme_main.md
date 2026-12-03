@@ -12,8 +12,8 @@ For a quick summary, see the [main README](../README.md).
 | [`svt_opus_encoder.py`](../svt_opus_encoder.py) | [SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential/) via av1an | Auto SDR/HDR and 1080p/4K. Default CRF 30, tune SSIM. |
 | [`aom_opus_encoder.py`](../aom_opus_encoder.py) | [aom-psy101](https://gitlab.com/damian101/aom-psy101) via av1an | Same prep path as SVT. Default cq-level 25, two-pass. |
 | [`cropdetect/cropdetect.py`](../cropdetect/cropdetect.py) | ffmpeg cropdetect | Safe crop for mixed AR (flashbacks, IMAX). Own [readme](../cropdetect/). |
-| [`tools/mdegrain.py`](../tools/mdegrain.py) | MDegrain2 (mvtools) | Denoise before the xav queue. Default thsad 250, `--low` 150, `--high` 350. VFR and 4K/HDR. Writes a measured grain table `<name>.tbl` (SvtFgEssential). Own [readme](../tools/). |
-| [`tools/av1grain.py`](../tools/av1grain.py) | [grav1synth](https://github.com/rust-av/grav1synth) | Film grain on finished AV1 MKVs, no re-encode. Uses a matching `<name>.tbl` from `mdegrain.py` when present (wins over `--iso` / `--preset`). Own [readme](../tools/). |
+| [`tools/mdegrain.py`](../tools/mdegrain.py) | MDegrain2 (mvtools) | Denoise before the xav queue. Default thsad 250, `--low` 150, `--high` 350. VFR and 4K/HDR. Own [readme](../tools/). |
+| [`tools/av1grain.py`](../tools/av1grain.py) | [grav1synth](https://github.com/rust-av/grav1synth) | Film grain on finished AV1 MKVs, no re-encode. Own [readme](../tools/). |
 | [`tools/nodownmix-apply.py`](../tools/nodownmix-apply.py) | Python stdlib | Batch-add or `--remove` `.nodownmix` tags before `.mkv` for per-file `--no-downmix` (supports `-n` dry-run, `-r` recursive). Own [readme](../tools/). |
 
 ## Usage
@@ -38,8 +38,8 @@ xav_automation.py
 
 [`tools/`](../tools/) has its own programs:
 
-- `mdegrain.py` needs VapourSynth with `ffms2`, `mvtools`, and `zsmooth`. No flag uses thsad 250. `--low` is 150, `--high` is 350, and `--thsad N` sets the strength. Combining those flags prints a warning and exits without encoding. `mdegrain.py` also writes a grain table per movie with `SvtFgEssential` from SVT-AV1-Essential v4.3.1+ (`--grain-table pair|auto|off`).
-- `av1grain.py` needs [grav1synth](https://github.com/rust-av/grav1synth), plus an `ffprobe` with `libdav1d` for grain tables.
+- `mdegrain.py` needs VapourSynth with `ffms2`, `mvtools`, and `zsmooth`. No flag uses thsad 250. `--low` is 150, `--high` is 350, and `--thsad N` sets the strength. Combining those flags prints a warning and exits without encoding.
+- `av1grain.py` needs [grav1synth](https://github.com/rust-av/grav1synth).
 - `nodownmix-apply.py` uses only Python's standard library to batch-tag or untag `.mkv` files with `.nodownmix` before encoding (or `--remove` afterwards).
 
 The full list and `--check` commands are in the [tools README](../tools/).

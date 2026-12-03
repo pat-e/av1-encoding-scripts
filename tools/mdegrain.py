@@ -16,14 +16,7 @@
 #      Neither 10-bit x264 CRF 0 (QP 12) nor x265 CRF 0 is bit-exact, avoiding
 #      2.5-3.5x lossless filesize bloat while staying visually transparent for xav.
 #   4. mkvmerge: new video first, then everything from the source except its video
-#   5. Grain table (default --grain-table pair): SvtFgEssential compares the grainy
-#      source frames (piped from the same VapourSynth clip, before MDegrain2) with the
-#      denoised encode and writes completed/<name>.tbl, the grain that was removed,
-#      one entry per frame. --grain-table auto measures the source alone
-#      (--strength -1, with SvtScdEssential scene cuts); off skips it. A failed or
-#      missing measurement only warns: the denoised file is still completed.
-#      av1grain.py later applies <name>.tbl to the AV1 encode of <name>.mkv.
-#   6. Result -> completed/<same name>, source -> original/<same name>,
+#   5. Result -> completed/<same name>, source -> original/<same name>,
 #      on error the source -> failed/<same name>. One log per file in conv_logs/.
 # CPU pin matches xav_automation.py. Detect the logical CPUs, leave the last
 # --reserve-threads (default 2) free, and run on the first cores (32 threads
@@ -51,12 +44,6 @@ DIR_CONV_LOGS = Path("conv_logs")
 DIR_FAILED = Path("failed")
 TMP_SUFFIX = ".mdeg-tmp.mkv"
 CFR_TMP_SUFFIX = ".mdeg-cfr.mkv"
-TABLE_SUFFIX = ".tbl"
-GRAIN_TABLE_MODES = ("pair", "auto", "off")
-DEFAULT_GRAIN_TABLE = "pair"
-FG_TOOL = "SvtFgEssential"
-SCD_TOOL = "SvtScdEssential"
-FG_MAX_JOBS = 256
 REQUIRED_TOOLS = ["ffmpeg", "ffprobe", "mkvmerge", "mediainfo"]
 # namespace, install name. ffms2 lives in /usr/lib/vapoursynth and needs the profile.d path.
 REQUIRED_PLUGINS = (
@@ -1522,9 +1509,7 @@ def build_degrain(path, cachefile, thsad, threads, track, color, ffms2_fps=None)
         thsad=params["thsad"], thsadc=params["thsadc"], thscd1=400, thscd2=130,
     )
     out = core.resize.Point(denoised, format=vs.YUV420P10, dither_type="error_diffusion")
-    # Same frames and format as `out`, without MDegrain2: the grainy reference for the grain table.
-    grainy = core.resize.Point(work, format=vs.YUV420P10, dither_type="error_diffusion")
-    return clip, out, params, grainy
+    return clip, out, params
 
 
 def encode(out, tmp_video, plan, color):
@@ -1629,114 +1614,6 @@ def remux(dest, tmp_video, source, src_vtrack, color):
         raise RuntimeError(f"mkvmerge exited with code {res.returncode}")
 
 
-def feed_clip(clip, args, label):
-    """Pipe a VapourSynth clip as Y4M into a tool. Returns (exit code, output lines)."""
-    print(f"    - {label}: {' '.join(str(a) for a in args)}")
-    kwargs = {
-        "stdin": subprocess.PIPE,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.STDOUT,
-        "bufsize": 0,
-    }
-    if sys.platform != "win32":
-        kwargs["start_new_session"] = True
-    proc = subprocess.Popen(args, **kwargs)
-    progress = ProgressLine(label, clip.num_frames)
-    lines = []
-
-    def pump():
-        for raw in iter(proc.stdout.readline, b""):
-            text = raw.decode("utf-8", errors="replace").rstrip()
-            lines.append(text)
-            progress.clear()
-            print(f"      {text}")
-
-    feed_error = []
-
-    def feed():
-        try:
-            clip.output(proc.stdin, y4m=True, progress_update=progress.update)
-            proc.stdin.close()
-        except BaseException as exc:
-            feed_error.append(exc)
-
-    reader = threading.Thread(target=pump, daemon=True)
-    feeder = threading.Thread(target=feed, daemon=True)
-    reader.start()
-    feeder.start()
-    try:
-        while feeder.is_alive():
-            feeder.join(0.5)
-        if feed_error:
-            if isinstance(feed_error[0], (BrokenPipeError, OSError)):
-                ret = proc.wait()
-                reader.join(5)
-                raise RuntimeError(f"{args[0]} stopped reading the frames (exit code {ret})")
-            stop_proc(proc)
-            reader.join(5)
-            raise feed_error[0]
-        ret = proc.wait()
-        reader.join()
-    except BaseException:
-        stop_proc(proc)
-        feeder.join(10)
-        reader.join(5)
-        raise
-    finally:
-        progress.clear()
-    return ret, lines
-
-
-def grain_tools_missing(mode):
-    needed = [] if mode == "off" else [FG_TOOL] + ([SCD_TOOL] if mode == "auto" else [])
-    return [tool for tool in needed if shutil.which(tool) is None]
-
-
-def measure_grain_table(mode, grainy, denoised_file, table_out, scd_out, threads):
-    """Write an AV1 film grain table (one entry per frame) for av1grain.py.
-
-    pair: grain = grainy source minus the denoised encode (what MDegrain2 removed).
-    auto: SvtFgEssential estimates the grain from the grainy source alone.
-    """
-    n_frames = grainy.num_frames
-    if mode == "pair":
-        args = [
-            FG_TOOL, "--source", "-", "--target", safe_path_arg(denoised_file), "--table", safe_path_arg(table_out),
-            "--table-events", "per-frame",
-            "--jobs", str(max(1, min(FG_MAX_JOBS, threads))),
-        ]
-    else:
-        # Scene cuts from the denoised encode (same frames); no periodic keyframes, so
-        # the automatic analysis only restarts at real cuts.
-        run_logged([SCD_TOOL, safe_path_arg(denoised_file), safe_path_arg(scd_out), "--keyint", "0"])
-        if not file_is_usable(scd_out):
-            raise RuntimeError(f"{SCD_TOOL} wrote no scene list")
-        args = [
-            FG_TOOL, "--source", "-", "--table", safe_path_arg(table_out),
-            "--strength", "-1", "--keyframes", f"@{scd_out}",
-        ]
-    start = time.monotonic()
-    ret, lines = feed_clip(grainy, args, f"Grain table ({mode})")
-    elapsed = max(time.monotonic() - start, 0.001)
-    if ret != 0:
-        raise RuntimeError(f"{FG_TOOL} exited with code {ret}")
-    processed = None
-    for line in lines:
-        match = re.search(r"Processed (\d+) frame", line)
-        if match:
-            processed = int(match.group(1))
-    if processed != n_frames:
-        raise RuntimeError(f"{FG_TOOL} processed {processed} frames, expected {n_frames}")
-    if not file_is_usable(table_out):
-        raise RuntimeError(f"{FG_TOOL} wrote no table")
-    with table_out.open(encoding="utf-8", errors="replace") as handle:
-        header = handle.readline().strip()
-        entries = sum(1 for line in handle if line.startswith("E "))
-    if header != "filmgrn1" or entries != n_frames:
-        raise RuntimeError(f"table has {entries} entries for {n_frames} frames (header '{header}')")
-    print(f"    - Grain table: {entries} per-frame entries in {format_duration(elapsed)} ({n_frames / elapsed:.1f} fps)")
-
-
 def count_video_packets(path):
     info = run_json([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
@@ -1763,19 +1640,16 @@ def container_duration(identify):
     return int(identify["container"]["properties"].get("duration", 0)) / 1e9
 
 
-def process_file(file_path, thsad, threads, grain_table=DEFAULT_GRAIN_TABLE):
+def process_file(file_path, thsad, threads):
     tmp_video = file_path.with_name(f".{file_path.stem}{TMP_SUFFIX}")
     ffindex = file_path.with_name(f".{file_path.stem}.mdeg-tmp.ffindex")
     muxed = file_path.with_name(f".{file_path.stem}.mdeg-mux.mkv")
     # Registered up front so a failed CFR conversion still deletes its file.
     cfr_file = file_path.with_name(f".{file_path.stem}{CFR_TMP_SUFFIX}")
-    table_tmp = file_path.with_name(f".{file_path.stem}.mdeg-tmp{TABLE_SUFFIX}")
-    scd_tmp = file_path.with_name(f".{file_path.stem}.mdeg-scd.cfg")
-    table_dest = DIR_COMPLETED / f"{file_path.stem}{TABLE_SUFFIX}"
     completed_dest = DIR_COMPLETED / file_path.name
     original_dest = DIR_ORIGINAL / file_path.name
     dests = (completed_dest, original_dest)
-    temps = [tmp_video, ffindex, muxed, cfr_file, table_tmp, scd_tmp]
+    temps = [tmp_video, ffindex, muxed, cfr_file]
     denoise_path = file_path
     try:
         print(f"Analyzing file: {file_path.resolve()}")
@@ -1812,7 +1686,7 @@ def process_file(file_path, thsad, threads, grain_table=DEFAULT_GRAIN_TABLE):
 
         print(f"    - Indexing (ffms2) and building 16-bit MDegrain2 (thsad={thsad}, threads={threads})...")
         try:
-            clip, out, deg, grainy = build_degrain(
+            clip, out, deg = build_degrain(
                 denoise_path, ffindex, thsad, threads, track, color, ffms2_fps=ffms2_fps,
             )
         except Exception as exc:
@@ -1822,7 +1696,7 @@ def process_file(file_path, thsad, threads, grain_table=DEFAULT_GRAIN_TABLE):
             ffindex.unlink(missing_ok=True)
             denoise_path = make_cfr_intermediate(file_path, track, is_vfr, target_cfr_fps, plan, color)
             ffms2_fps = None
-            clip, out, deg, grainy = build_degrain(denoise_path, ffindex, thsad, threads, track, color)
+            clip, out, deg = build_degrain(denoise_path, ffindex, thsad, threads, track, color)
         print(
             f"    - Denoise clip: {clip.width}x{clip.height} {clip.format.name} -> YUV420P16 -> {plan['pix_fmt']}, "
             f"pel={deg['pel']}, blksize={deg['blksize']}/{deg['overlap']}, "
@@ -1882,42 +1756,12 @@ def process_file(file_path, thsad, threads, grain_table=DEFAULT_GRAIN_TABLE):
             raise RuntimeError(f"output is not packet-CFR ({cfr_why})")
         print(f"    - OK: {out_fmt}, CFR, duration, audio/subtitle tracks and chapters match.")
 
-        have_table = False
-        if grain_table != "off":
-            print(f"Measuring grain table ({grain_table})...")
-            missing = grain_tools_missing(grain_table)
-            if missing:
-                print(f"    - WARNING: {', '.join(missing)} not found. No grain table for this file.")
-            else:
-                try:
-                    measure_grain_table(grain_table, grainy, tmp_video, table_tmp, scd_tmp, threads)
-                    have_table = True
-                except Exception as exc:
-                    if INTERRUPTED:
-                        raise KeyboardInterrupt from exc
-                    print(
-                        f"    - WARNING: grain table not written ({exc}). The denoised file is still "
-                        "completed; av1grain.py will use --iso / --preset for it."
-                    )
-                    table_tmp.unlink(missing_ok=True)
-
         print("Moving files to final destinations...")
         for dest in dests:
             if dest.exists() or dest.is_symlink():
                 raise FileExistsError(f"destination already exists: {dest}")
         safe_move(muxed, completed_dest)
         safe_move(file_path, original_dest)
-        if have_table:
-            table_dest.unlink(missing_ok=True)
-            try:
-                safe_move(table_tmp, table_dest)
-                print(f"    - Grain table: {table_dest}")
-            except OSError as exc:
-                print(f"    - WARNING: could not move {table_tmp.name} to {table_dest}: {exc}", file=sys.stderr)
-        elif table_dest.exists():
-            # A table from an earlier run would no longer match this denoised file.
-            table_dest.unlink()
-            print(f"    - Removed old {table_dest} (no new table for this file)")
     finally:
         for temp in temps:
             if temp != file_path and temp.exists():
@@ -2006,9 +1850,6 @@ def check_environment(report_only=False):
         print("  OK      libx264 yuv420p10le")
     else:
         print("  note    libx264 has no yuv420p10le; <=1080p SDR uses libx265 CRF 0")
-    for tool, use in ((FG_TOOL, "grain tables, --grain-table pair/auto"), (SCD_TOOL, "--grain-table auto")):
-        state = "OK" if shutil.which(tool) else "MISSING"
-        print(f"  {state:7} {tool} (optional; {use})")
     failed = bool(tool_missing or loaded is None or plugin_missing)
     if loaded is None:
         print("Required Python package 'vapoursynth' is not installed.")
@@ -2024,7 +1865,7 @@ def check_environment(report_only=False):
     print("All required tools and plugins are available.")
 
 
-def main(thsad, reserved_threads, grain_table=DEFAULT_GRAIN_TABLE):
+def main(thsad, reserved_threads):
     signal.signal(signal.SIGINT, on_sigint)
     plan = cpu_plan(reserved_threads)
     threads = apply_cpu_plan(plan)
@@ -2032,10 +1873,6 @@ def main(thsad, reserved_threads, grain_table=DEFAULT_GRAIN_TABLE):
     check_environment()
     if not shutil.which("HandBrakeCLI"):
         print("Warning: HandBrakeCLI not found. VFR and failed CFR probes will use the ffmpeg fallback.")
-    missing_fg = grain_tools_missing(grain_table)
-    if missing_fg:
-        print(f"Warning: {', '.join(missing_fg)} not found. Files are denoised without a grain table "
-              "(use --grain-table off to silence this).")
 
     current_dir = Path(".")
     if not list_source_mkvs(current_dir):
@@ -2043,7 +1880,7 @@ def main(thsad, reserved_threads, grain_table=DEFAULT_GRAIN_TABLE):
         return
     for folder in (DIR_COMPLETED, DIR_ORIGINAL, DIR_CONV_LOGS, DIR_FAILED):
         folder.mkdir(exist_ok=True, parents=True)
-    print(f"mdegrain: thsad={thsad}, grain table: {grain_table}, CPU affinity {affinity_log_line(plan)} ({threads} threads)")
+    print(f"mdegrain: thsad={thsad}, CPU affinity {affinity_log_line(plan)} ({threads} threads)")
 
     any_failed = False
     unmoved = set()
@@ -2069,7 +1906,7 @@ def main(thsad, reserved_threads, grain_table=DEFAULT_GRAIN_TABLE):
                 print(f"STARTING LOG FOR: {file_path.name}")
                 print(f"Processing started at: {started}")
                 print("-" * width)
-                process_file(file_path, thsad, threads, grain_table)
+                process_file(file_path, thsad, threads)
             except KeyboardInterrupt:
                 print("\nInterrupted. Source left in place, temp files removed.")
                 sys.stdout, sys.stderr = console_out, console_err
@@ -2124,21 +1961,9 @@ For each *.mkv:
        above 1080p or HDR -> libx265 10-bit CRF 0 superfast
   4. remux: new video + all audio, subs, chapters, attachments from the source
   5. checks frames, duration, pixel format, CFR, tracks and chapters
-  6. grain table (--grain-table, default pair): SvtFgEssential measures the
-     grain MDegrain2 removed (grainy source frames vs the denoised encode,
-     one entry per frame) and writes completed/<name>.tbl. Encode
-     completed/<name>.mkv as usual (xav_automation.py), then put the AV1
-     result and <name>.tbl in one folder and run av1grain.py there: it
-     applies the measured grain instead of --iso / --preset.
-       pair  what MDegrain2 removed (recommended)
-       auto  SvtFgEssential --strength -1 on the grainy source alone,
-             restarted at SvtScdEssential scene cuts
-       off   no table
-     A missing tool or a failed measurement only warns; the denoised file
-     is still completed.
 
 Folders (created in the current folder, like xav_automation.py):
-  completed/   finished files (+ <name>.tbl), ready for the xav_automation.py queue
+  completed/   finished files, ready for the xav_automation.py queue
   original/    the untouched sources
   failed/      sources that failed
   conv_logs/   one log per file
@@ -2151,8 +1976,6 @@ metadata are not kept. Intermediates are visually transparent near-lossless
 Needs ffmpeg, ffprobe, mkvmerge, mediainfo, and the VapourSynth plugins
 ffms2, mvtools, and zsmooth. If a plugin does not load, the script names
 the package and, when needed, the /etc/profile.d plugin-path line.
-Grain tables need SvtFgEssential (and SvtScdEssential for auto) on PATH,
-from SVT-AV1-Essential v4.3.1+.
 
 CPU pin matches xav_automation.py. The script counts logical CPUs and
 leaves the last --reserve-threads (default 2) free, so a 32-thread CPU
@@ -2182,9 +2005,6 @@ examples:
   mdegrain.py --thsad 200
       set the strength yourself
 
-  mdegrain.py --grain-table off
-      denoise only, no completed/<name>.tbl
-
   mdegrain.py --reserve-threads 4
       leave the last 4 logical CPUs free (default = 2; 32 threads → CPUs 0-27)
 
@@ -2209,16 +2029,6 @@ thsad guide: 150 = light, 250 = default, 350 = strong (thsadc is thsad // 2)""",
             f"(default: {RESERVED_THREADS}; 32 threads → CPUs 0-29). "
             "Same reservation as xav_automation.py. "
             "VapourSynth thread count is the CPUs that remain."
-        ),
-    )
-    parser.add_argument(
-        "--grain-table",
-        choices=GRAIN_TABLE_MODES,
-        default=DEFAULT_GRAIN_TABLE,
-        help=(
-            f"Write completed/<name>{TABLE_SUFFIX} for av1grain.py (default: {DEFAULT_GRAIN_TABLE}). "
-            "pair = grain MDegrain2 removed (source vs denoised), "
-            "auto = SvtFgEssential --strength -1 on the source alone, off = no table."
         ),
     )
     parser.add_argument("--check", action="store_true",
@@ -2258,4 +2068,4 @@ thsad guide: 150 = light, 250 = default, 350 = strong (thsadc is thsad // 2)""",
         print(f"CPU plan: {affinity_log_line(cpu_plan(args.reserve_threads))}")
         check_environment(report_only=True)
         sys.exit(0)
-    main(thsad, args.reserve_threads, args.grain_table)
+    main(thsad, args.reserve_threads)

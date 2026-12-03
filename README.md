@@ -10,7 +10,7 @@ Batch-encode `.mkv` files to **AV1** video and **Opus** audio. Drop your MKVs in
 | [`svt_opus_encoder.py`](svt_opus_encoder.py) | [SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential/) via av1an | Auto SDR/HDR & 1080p/4K, CRF 30, tune SSIM. |
 | [`aom_opus_encoder.py`](aom_opus_encoder.py) | [aom-psy101](https://gitlab.com/damian101/aom-psy101) via av1an | Auto SDR/HDR & 1080p/4K, two-pass cq-level 25. |
 | [`cropdetect/cropdetect.py`](cropdetect/cropdetect.py) | ffmpeg cropdetect | Safe crop detection for mixed aspect ratios ([docs](cropdetect/)). |
-| [`tools/mdegrain.py`](tools/mdegrain.py) | MDegrain2 (mvtools) | 16-bit denoise + measured grain tables before encoding ([docs](tools/)). |
+| [`tools/mdegrain.py`](tools/mdegrain.py) | MDegrain2 (mvtools) | 16-bit denoise before encoding ([docs](tools/)). |
 | [`tools/av1grain.py`](tools/av1grain.py) | [grav1synth](https://github.com/rust-av/grav1synth) | Add film grain to finished AV1 MKVs without re-encoding ([docs](tools/)). |
 | [`tools/nodownmix-apply.py`](tools/nodownmix-apply.py) | Python stdlib | Batch-add or remove `.nodownmix` filename tags ([docs](tools/)). |
 
