@@ -42,6 +42,7 @@ xav_automation.py
 - **[Full README & details](docs/readme_main.md)** — complete requirements, flags, audio pipeline, and subtitle font cleanup behavior
 - **[Encoding guide](docs/GUIDE.md)** — how each script works and why (HandBrake vs remux, VFR, downmix, folders)
 - **[Parameters](docs/parameters.md)** — encoder flag tables, loudnorm/downmix specs, CFR probe, and av1an/xav commands
+- **[Benchmarks](docs/benchmark.md)** — measured 7950X3D worker, `--lp`, `-b`, RAM, and preset 0/1/2 comparisons
 - **[Tools](tools/)** & **[Cropdetect](cropdetect/)** — standalone helper scripts
 
 MIT — see [`LICENSE.md`](LICENSE.md).
