@@ -169,7 +169,7 @@ Parameters initialized for the `svt-av1` encoder (as used in `svt_opus_encoder.p
 | `--scd` | `0` | `0` | `0` | Scene change detection OFF (av1an handles scene cuts). |
 | `--scm` | `0` | `0` | `0` | Screen content detection OFF (0: off, 1: on, 2: content adaptive). |
 | `--keyint` | `0` | `0` | `0` | Keyframe interval OFF (av1an inserts keyframes). |
-| `--lp` | `2` | `2` | `2` | Logical processors per av1an worker (matches `--set-thread-affinity 2`). |
+| `--lp` | `2` (≤1080p) / `4` (>1080p) | `2` (≤1080p) / `4` (>1080p) | `2` (≤1080p) / `4` (>1080p) | LevelOfParallelism per av1an worker (0–6). Chosen from video height unless `--lp` is set. |
 | `--tune` | `2` | `2` | `2` | SVT-AV1-Essential tune: 0=VQ, 1=PSNR, 2=SSIM, 3=IQ, 4=MS_SSIM. |
 | `--progress` | `2` | `2` | `2` | Detailed progress output. |
 
@@ -184,7 +184,7 @@ Parameters used for the `svt-av1` encoder when invoked via `xav` (as used in `xa
 | `--preset` | `1` (≤1080p) / `2` (>1080p) | Speed preset. Chosen from video height only (HDR 1080p stays preset 1 unless `--preset` is set). |
 | `--tune` | `2` | SVT-AV1-Essential tune mode: 0=VQ, 1=PSNR, 2=SSIM, 3=IQ, 4=MS_SSIM. |
 | `--crf` | `30` | Constant Rate Factor. Always passed for every resolution so Essential does not apply `--quality medium` (CRF 35) above 1080p. |
-| `--lp` | `2` | LevelOfParallelism per xav worker (0–6). Same value as `svt_opus_encoder.py`. |
+| `--lp` | `2` (≤1080p) / `4` (>1080p) | LevelOfParallelism per xav worker (0–6). Chosen from video height unless `--lp` is set. |
 
 *(Note: `--preset`, `--tune`, and `--crf` can be overridden when executing the script. Color primaries/transfer/matrix are not set on the xav command line.)*
 
@@ -217,7 +217,7 @@ av1an -i <vpy_script> -o <encoded_mkv> -n \
   --resume \
   --sc-pix-format yuv420p \
   -c mkvmerge \
-  --set-thread-affinity 2 \
+  --set-thread-affinity <affinity> \
   --pix-format yuv420p10le \
   --force \
   --no-defaults \
@@ -225,7 +225,7 @@ av1an -i <vpy_script> -o <encoded_mkv> -n \
   -v "<svt_av1_encoder_parameters_above>"
 ```
 
-`<calculated_workers>` is `(cpu_count // 2) - 1` (minimum 1), not a fixed worker count.
+`<calculated_workers>` and `--set-thread-affinity` scale with `--lp` after reserving the last 2 logical CPUs (`--reserve-threads`): ≤1080p defaults to `--lp 2`, `allowed // 3` workers, `--set-thread-affinity 3` (`10` workers on 32 threads); >1080p defaults to `--lp 4`, `allowed // 6` workers, `--set-thread-affinity 6` (`5` workers on 32 threads). Override with `--lp` / `--workers`.
 
 The VapourSynth script uses `ffms2.Source`, optional `std.CropAbs` when `--autocrop` is set, then `resize.Point` to `YUV420P10` with `matrix_in_s="709"` (SDR) or `"2020ncl"` (HDR).
 
@@ -233,17 +233,17 @@ The VapourSynth script uses `ffms2.Source`, optional `std.CropAbs` when `--autoc
 Arguments used to start `xav` using the SVT-AV1 encoder (as used in `xav_automation.py`):
 ```text
 taskset -c 0-<last_allowed> xav -e svt-av1 \
-  -p "--preset <preset> --tune <tune> --crf <crf> --lp 2" \
-  -w <allowed_cpus/2> \
-  -b 1 \
+  -p "--preset <preset> --tune <tune> --crf <crf> --lp <lp>" \
+  -w <workers> \
+  -b <buff> \
   <intermediate_file> \
   <encoded_video_file>
 ```
 - `taskset -c`: On Linux, pins xav to every logical CPU except the last two (32 threads → `0-29`). Override with `--reserve-threads`. Skip pinning with `--no-taskset`.
 - Windows 11 and Windows Server 2022 do not use `taskset`. The same CPU list is set with `SetProcessAffinityMask` while `xav` is still suspended, then it is resumed, so each SVT worker inherits the mask. The mask is one processor group, 64 logical CPUs at most. On a larger machine those extra CPUs stay free, and `--reserve-threads` still leaves the top of the group free. `-w` follows the CPUs inside the mask.
-- `-w`: Default `allowed_cpus // 2` (15 on a 32-thread CPU). Same worker density as av1an `(cpu_count // 2) - 1`. Override with `--workers`.
-- `--lp 2`: Passed inside `-p` to every xav worker so SVT does not auto-size each encode to the whole CPU. Override with `--lp`.
-- `-b 1`: Buffer size of 1.
+- `--lp`: Defaults to `2` for ≤1080p and `4` for >1080p so SVT does not auto-size each encode to the whole CPU. Override with `--lp`.
+- `-w`: Scales with `--lp` (`allowed // 3` for `--lp 2`, `allowed // 6` for `--lp 4`; `1` for `--lp 0`). On a 32-thread CPU (`allowed = 30`): `10` workers for ≤1080p and `5` workers for >1080p. Override with `--workers`.
+- `-b`: Extra pre-decoded chunks buffered ahead of workers. Defaults to `min(4, workers)` for ≤1080p and `min(3, workers)` for >1080p. Override with `--buff` (use `--buff 0` for 10-bit zero-copy).
 - `--preset`: Defaults to `1` for ≤1080p, `2` for >1080p (overridable via `--preset`).
 - `--tune`: Defaults to `2` (SSIM) (overridable via `--tune`).
 - `--crf`: Defaults to `30` for all resolutions (overridable via `--crf`). Always passed.

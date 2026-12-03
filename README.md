@@ -28,7 +28,7 @@ xav_automation.py
 
 - **Audio downmix**: `--downmix [nightmode|balanced|standard]` (default `nightmode`), or keep surround via `--no-downmix` / per-file `*.nodownmix.mkv` tag.
 - **Loudness**: `--norm-i` / `--norm-tp` (defaults `-18 LUFS` when downmixing, `-23 LUFS` without downmix; `-1.5 dBTP`, `LRA 50`), or `--no-norm` to skip.
-- **Video**: `--crf`, `--preset`, `--tune`, `--grain`, `--autocrop` (av1an scripts), plus `--workers`, `--lp`, `--reserve-threads`, `--no-taskset`, `--check` (`xav_automation.py`).
+- **Video**: `--crf`, `--preset`, `--tune`, `--grain`, `--autocrop` (av1an scripts), `--lp`, `--workers`, `--reserve-threads` (SVT scripts), plus `--buff`, `--no-taskset`, `--check` (`xav_automation.py`).
 - **Fonts**: Unused ASS/SSA font attachments are cleaned automatically (skip with `--nofontsclean` / `-nfc`).
 
 ## Highlights

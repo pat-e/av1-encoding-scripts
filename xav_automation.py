@@ -11,16 +11,16 @@
 # Otherwise HandBrake: 1080p SDR → x264 / x264_10bit all-intra; 4K/HDR → x265_10bit.
 # Format convert: 12/16-bit → 10-bit; 4:2:2 / 4:4:4 / RGB → yuv420p10le.
 # ffmpeg is only a fallback if HandBrake produces an empty file.
-# 1080p or lower: -p "--preset 1 --tune 2 --crf 30 --lp 1"  -w <allowed>  -b 1
-# Above 1080p:    -p "--preset 2 --tune 2 --crf 30 --lp 1"  -w <allowed>  -b 1
+# 1080p or lower: -p "--preset 1 --tune 2 --crf 30 --lp 2"  -w <allowed//3>  -b 4 (capped at -w)
+# Above 1080p:    -p "--preset 2 --tune 2 --crf 30 --lp 4"  -w <allowed//6>  -b 3 (capped at -w)
 # --tune is SVT-AV1-Essential (default 2 = SSIM). --crf 30 always so Essential
-# does not apply --quality medium (CRF 35) above 1080p. -b is 1.
+# does not apply --quality medium (CRF 35) above 1080p.
 # xav is pinned off the last two logical CPUs (32 threads → 0-29). Linux uses
 # taskset. Windows 11 / Server 2022 sets the same limit with a process
 # affinity mask before xav starts, so SVT workers inherit it. A Windows mask
 # names at most one processor group (64 logical CPUs); any CPU past that stays
-# free. Workers are allowed_cpus with --lp 1 (30 workers on a 7950X3D) and
-# allowed_cpus // 2 for other --lp values (15 workers on a 7950X3D).
+# free. Default workers scale with --lp (allowed//3 for --lp 2 → 10 workers at
+# <=1080p; allowed//6 for --lp 4 → 5 workers at >1080p on a 32-thread CPU).
 # Audio: Stereo/mono AAC & Opus remuxed untouched; >2ch AAC & Opus remuxed when downmix is disabled,
 # or downmixed to stereo Opus when downmix is enabled. All other codecs are encoded to Opus via a
 # zero-temp-FLAC streaming pipeline (ffmpeg -> opusenc -> mkvmerge): layout-aware stereo downmix
@@ -64,13 +64,26 @@ DIR_FAILED = Path("failed")
 REMUX_CODECS = {"aac", "opus"}
 
 XAV_ENCODER = "svt-av1"
-XAV_BUFF = 1
+# Extra pre-decoded chunks (-b) buffered ahead of workers (capped at -w by default).
+XAV_BUFF_1080 = 4
+XAV_BUFF_4K = 3
 # Leave the last N logical CPUs for the OS / desktop / ssh. xav is pinned to
-# 0..(cpu_count - N - 1). On a 32-thread 7950X3D that is 0-29. Windows can only
+# 0..(cpu_count - N - 1). On a 32-thread CPU that is 0-29. Windows can only
 # express this for one group of at most 64 logical CPUs.
 XAV_RESERVED_THREADS = 2
-# SVT-AV1-Essential LevelOfParallelism per xav worker. 0 = auto from core count.
-XAV_LP = 2
+# Resolution-aware SVT-AV1-Essential LevelOfParallelism (--lp) per xav worker.
+# 0 = auto-size a single SVT instance to the whole CPU.
+XAV_LP_1080 = 2
+XAV_LP_4K = 4
+# Logical CPUs budgeted per xav worker for each --lp level (0 → 1 worker).
+XAV_LP_CPUS_PER_WORKER = {
+    1: 1,
+    2: 3,
+    3: 5,
+    4: 6,
+    5: 10,
+    6: 16,
+}
 PRESET_1080 = 1
 PRESET_4K = 2
 HEIGHT_4K = 1080
@@ -691,12 +704,34 @@ def affinity_log_line(plan):
     )
 
 
-def xav_worker_count(allowed_cpus, lp=XAV_LP):
-    """Use 1 worker per allowed CPU when --lp 1; otherwise allowed_cpus // 2."""
-    resolved_lp = XAV_LP if lp is None else int(lp)
-    if resolved_lp == 1:
-        return max(1, int(allowed_cpus))
-    return max(1, int(allowed_cpus) // 2)
+def xav_lp(track, override=None):
+    if override is not None:
+        return max(0, min(6, int(override)))
+    return XAV_LP_4K if is_4k_path(track) else XAV_LP_1080
+
+
+def xav_worker_count(allowed_cpus, lp=XAV_LP_1080):
+    """Scale xav workers to SVT-AV1 --lp thread density (0 auto-sizes 1 worker)."""
+    resolved_lp = max(0, min(6, int(XAV_LP_1080 if lp is None else lp)))
+    if resolved_lp == 0:
+        return 1
+    cpus_per_worker = XAV_LP_CPUS_PER_WORKER.get(resolved_lp, 3)
+    return max(1, int(allowed_cpus) // cpus_per_worker)
+
+
+def xav_worker_formula_label(lp):
+    resolved_lp = max(0, min(6, int(lp)))
+    if resolved_lp == 0:
+        return "1 (--lp 0 auto-sizes)"
+    divisor = XAV_LP_CPUS_PER_WORKER.get(resolved_lp, 3)
+    return "allowed" if divisor == 1 else f"allowed/{divisor}"
+
+
+def xav_buff(track, workers, override=None):
+    if override is not None:
+        return max(0, int(override))
+    target = XAV_BUFF_4K if is_4k_path(track) else XAV_BUFF_1080
+    return min(target, max(1, int(workers)))
 
 
 def xav_preset(track, override=None):
@@ -2785,6 +2820,7 @@ def run_xav(
     reserved_threads=XAV_RESERVED_THREADS,
     use_taskset=True,
     lp_override=None,
+    buff_override=None,
 ):
     if file_is_usable(xav_output):
         print(f"    - Reusing existing xav output (resume): {xav_output}")
@@ -2796,18 +2832,17 @@ def run_xav(
     plan = xav_cpu_plan(reserved_threads)
     allowed_cpus = plan["allowed"]
     total_cpus = plan["total"]
-    lp = int(lp_override) if lp_override is not None else XAV_LP
-    lp = max(0, min(6, lp))
+    lp = xav_lp(track, lp_override)
     workers = int(workers_override) if workers_override is not None else xav_worker_count(allowed_cpus, lp)
     workers = max(1, workers)
-    buff = XAV_BUFF
+    buff = xav_buff(track, workers, buff_override)
     path_label = "4K+" if is_4k_path(track) else "1080p or lower"
     print(f"    - Path: {path_label} (height={video_height(track)})")
     if use_taskset:
         print(f"    - CPU affinity: {affinity_log_line(plan)}")
     else:
         print(f"    - CPU affinity: none ({total_cpus} logical CPUs)")
-    default_worker_formula = "allowed" if lp == 1 else "allowed/2"
+    default_worker_formula = xav_worker_formula_label(lp)
     print(
         f"    - Workers: {workers}  --lp {lp}  "
         f"(allowed CPUs: {allowed_cpus}, default is {default_worker_formula})  "
@@ -2903,13 +2938,12 @@ def main(
     reserved_threads=XAV_RESERVED_THREADS,
     use_taskset=True,
     lp=None,
+    buff=None,
 ):
     if check_only:
         plan = xav_cpu_plan(reserved_threads)
         allowed_cpus = plan["allowed"]
         total_cpus = plan["total"]
-        planned_lp = max(0, min(6, int(lp))) if lp is not None else XAV_LP
-        planned_workers = workers if workers is not None else xav_worker_count(allowed_cpus, planned_lp)
         if sys.platform == "win32":
             pin = (
                 f"Windows CPUs {plan['cpu_list']} ({allowed_cpus} allowed, "
@@ -2921,10 +2955,21 @@ def main(
                 f"last {total_cpus - allowed_cpus} reserved)"
             )
         print(
-            f"xav CPU plan: {total_cpus} logical CPUs, {pin}, "
-            f"-w {max(1, int(planned_workers))}, --lp {planned_lp}"
+            f"xav CPU plan: {total_cpus} logical CPUs, {pin}"
             + ("" if use_taskset else " (--no-taskset)")
         )
+        for label, sample_track in (
+            (f"<={HEIGHT_4K}p:", {"Height": str(HEIGHT_4K)}),
+            (f">{HEIGHT_4K}p: ", {"Height": str(HEIGHT_4K * 2)}),
+        ):
+            p_preset = xav_preset(sample_track, preset)
+            p_lp = xav_lp(sample_track, lp)
+            p_workers = max(1, int(workers)) if workers is not None else xav_worker_count(allowed_cpus, p_lp)
+            p_buff = xav_buff(sample_track, p_workers, buff)
+            print(
+                f"  {label} --preset {p_preset}, --lp {p_lp}, "
+                f"-w {p_workers}, -b {p_buff}"
+            )
         check_tools(report_only=True)
         return
     has_soxr = check_tools()
@@ -3012,6 +3057,7 @@ def main(
                 reserved_threads=reserved_threads,
                 use_taskset=use_taskset,
                 lp_override=lp,
+                buff_override=buff,
             )
 
             audio_temp_dir = None
@@ -3182,9 +3228,9 @@ if __name__ == "__main__":
         default=None,
         metavar="N",
         help=(
-            "Override xav -w. Default: allowed_cpus when --lp 1, else allowed_cpus//2, "
-            f"after reserving the last {XAV_RESERVED_THREADS} logical CPUs "
-            "(30 with --lp 1, 15 otherwise on a 32-thread CPU)."
+            "Override xav -w. Default scales with --lp after reserving the last "
+            f"{XAV_RESERVED_THREADS} logical CPUs (allowed//3 for --lp 2 at <={HEIGHT_4K}p, "
+            f"allowed//6 for --lp 4 at >{HEIGHT_4K}p → 10 and 5 on a 32-thread CPU)."
         ),
     )
     parser.add_argument(
@@ -3212,8 +3258,20 @@ if __name__ == "__main__":
         default=None,
         metavar="N",
         help=(
-            "SVT-AV1-Essential --lp (LevelOfParallelism 0-6) per xav worker. "
-            f"Default: {XAV_LP}. 0 lets each worker auto-size to the whole CPU."
+            "Override SVT-AV1-Essential --lp (LevelOfParallelism 0-6) per xav worker. "
+            f"Default: {XAV_LP_1080} if height<={HEIGHT_4K}, else {XAV_LP_4K}. "
+            "0 lets a single worker auto-size to the whole CPU."
+        ),
+    )
+    parser.add_argument(
+        "--buff",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Override xav -b (extra pre-decoded chunks buffered ahead of workers). "
+            f"Default: min({XAV_BUFF_1080}, workers) if height<={HEIGHT_4K}, "
+            f"else min({XAV_BUFF_4K}, workers). Pass 0 for 10-bit zero-copy."
         ),
     )
     parser.add_argument(
@@ -3237,4 +3295,5 @@ if __name__ == "__main__":
         reserved_threads=args.reserve_threads,
         use_taskset=not args.no_taskset,
         lp=args.lp,
+        buff=args.buff,
     )

@@ -11,7 +11,9 @@
 # ffmpeg is only a fallback if HandBrake produces an empty 1080p SDR file.
 # ≤1080p SDR: --preset 1. Above 1080p or HDR: --preset 2.
 # --crf 30 always (overrides Essential --quality medium, which would be CRF 35 above 1080p).
-# Av1an workers: cpu_count - 2 with --lp 1 (--set-thread-affinity 1), else (cpu_count // 2) - 1 (--set-thread-affinity 2).
+# Resolution-aware parallelism (reserving the last 2 logical CPUs by default):
+# ≤1080p: --lp 2, allowed//3 workers, --set-thread-affinity 3 (10 workers on 32T).
+# >1080p: --lp 4, allowed//6 workers, --set-thread-affinity 6 (5 workers on 32T).
 # Audio: Stereo/mono AAC & Opus remuxed untouched; >2ch AAC & Opus remuxed when downmix is disabled,
 # or downmixed to stereo Opus when downmix is enabled. All other codecs are encoded to Opus via a
 # zero-temp-FLAC streaming pipeline (ffmpeg -> opusenc -> mkvmerge): layout-aware stereo downmix
@@ -66,7 +68,20 @@ PRESET_1080 = 1
 PRESET_4K = 2
 DEFAULT_CRF = 30
 DEFAULT_TUNE = 2
-DEFAULT_LP = 2
+AV1AN_RESERVED_THREADS = 2
+# Resolution-aware SVT-AV1-Essential LevelOfParallelism (--lp) per av1an worker.
+# 0 = auto-size a single SVT instance to the allowed CPUs.
+DEFAULT_LP_1080 = 2
+DEFAULT_LP_4K = 4
+# Logical CPUs budgeted per av1an worker for each --lp level (0 → 1 worker).
+SVT_LP_CPUS_PER_WORKER = {
+    1: 1,
+    2: 3,
+    3: 5,
+    4: 6,
+    5: 10,
+    6: 16,
+}
 TUNE_NAMES = {
     0: "VQ",
     1: "PSNR",
@@ -112,7 +127,7 @@ SVT_AV1_BASE = {
     "scd": 0,
     "scm": 0,
     "keyint": 0,
-    "lp": DEFAULT_LP,
+    "lp": DEFAULT_LP_1080,
     "tune": DEFAULT_TUNE,
     "progress": 2,
 }
@@ -358,13 +373,18 @@ def svt_preset(track, override=None):
     return PRESET_4K if is_4k_path(track) or is_hdr(track) else PRESET_1080
 
 
+def svt_lp(track, override=None):
+    if override is not None:
+        return max(0, min(6, int(override)))
+    return DEFAULT_LP_4K if is_4k_path(track) else DEFAULT_LP_1080
+
+
 def svt_params_for_track(track, preset_override=None, crf_override=None, grain=None, tune_override=None, lp_override=None):
     params = dict(SVT_AV1_BASE)
     params["preset"] = svt_preset(track, preset_override)
     params["crf"] = int(crf_override) if crf_override is not None else DEFAULT_CRF
     params["tune"] = int(tune_override) if tune_override is not None else DEFAULT_TUNE
-    lp = int(lp_override) if lp_override is not None else DEFAULT_LP
-    params["lp"] = max(0, min(6, lp))
+    params["lp"] = svt_lp(track, lp_override)
     if is_hdr(track):
         params["color-primaries"] = 9
         params["matrix-coefficients"] = 9
@@ -382,14 +402,38 @@ def av1an_svt_param_string(params):
     return " ".join(f"--{key} {value}" for key, value in params.items())
 
 
-def av1an_worker_count(lp=DEFAULT_LP):
-    total_cores = os.cpu_count() or 4
-    resolved_lp = DEFAULT_LP if lp is None else int(lp)
-    if resolved_lp == 1:
-        workers = max(1, total_cores - 2)
+def av1an_worker_plan(
+    lp=DEFAULT_LP_1080,
+    workers_override=None,
+    reserved_threads=AV1AN_RESERVED_THREADS,
+    total_cores=None,
+):
+    """Scale av1an workers and --set-thread-affinity to SVT-AV1 --lp density."""
+    total = max(1, int(total_cores if total_cores is not None else (os.cpu_count() or 4)))
+    reserved = max(0, int(reserved_threads))
+    allowed = total - reserved
+    if allowed < 1:
+        allowed = total
+    resolved_lp = max(0, min(6, int(DEFAULT_LP_1080 if lp is None else lp)))
+    if resolved_lp == 0:
+        default_workers = 1
+        target_affinity = allowed
+        logic = "1 (--lp 0 auto-sizes)"
     else:
-        workers = max(1, (total_cores // 2) - 1)
-    return workers, total_cores
+        cpus_per_worker = SVT_LP_CPUS_PER_WORKER.get(resolved_lp, 3)
+        default_workers = max(1, allowed // cpus_per_worker)
+        target_affinity = cpus_per_worker
+        logic = "allowed" if cpus_per_worker == 1 else f"allowed/{cpus_per_worker}"
+    workers = max(1, int(workers_override)) if workers_override is not None else default_workers
+    # Cap per-worker affinity so workers * affinity stays within allowed CPUs.
+    thread_affinity = max(1, min(target_affinity, allowed // workers))
+    return {
+        "workers": workers,
+        "thread_affinity": thread_affinity,
+        "allowed": allowed,
+        "total": total,
+        "logic": logic,
+    }
 
 
 def intermediate_encoder(track):
@@ -3113,6 +3157,8 @@ def convert_video(
     grain=None,
     tune_override=None,
     lp_override=None,
+    workers_override=None,
+    reserved_threads=AV1AN_RESERVED_THREADS,
 ):
     print("  --- Starting Video Processing ---")
     vpy_file = Path(f"{file_path.stem}.vpy")
@@ -3160,14 +3206,22 @@ def convert_video(
     )
     av1an_video_params_str = av1an_svt_param_string(params)
     lp = params["lp"]
-    workers, total_cores = av1an_worker_count(lp)
-    thread_affinity = 1 if lp == 1 else 2
-    worker_logic = "Cores-2" if lp == 1 else "(Cores/2)-1"
+    plan = av1an_worker_plan(
+        lp=lp,
+        workers_override=workers_override,
+        reserved_threads=reserved_threads,
+    )
+    workers = plan["workers"]
+    total_cores = plan["total"]
+    allowed_cores = plan["allowed"]
+    thread_affinity = plan["thread_affinity"]
+    worker_logic = plan["logic"]
     tune = params["tune"]
     print(f"    - Path: {path_label(track)}")
     print(
         f"    - Using {workers} workers for av1an "
-        f"(Total Cores: {total_cores}, --lp {lp}, --set-thread-affinity {thread_affinity}, Logic: {worker_logic})."
+        f"(Total CPUs: {total_cores}, allowed: {allowed_cores}, --lp {lp}, "
+        f"--set-thread-affinity {thread_affinity}, default: {worker_logic})."
     )
     print(
         f"    - preset: {params['preset']}  crf: {params['crf']}  "
@@ -3263,6 +3317,8 @@ def main(
     no_norm=False,
     no_font_clean=False,
     lp=None,
+    workers=None,
+    reserved_threads=AV1AN_RESERVED_THREADS,
 ):
     has_soxr = check_tools()
     effective_norm_tp = DEFAULT_NORM_TP if norm_tp is None else norm_tp
@@ -3356,6 +3412,8 @@ def main(
                 grain=grain,
                 tune_override=tune,
                 lp_override=lp,
+                workers_override=workers,
+                reserved_threads=reserved_threads,
             )
 
             muxed = Path(f"output-{file_path.name}")
@@ -3511,10 +3569,31 @@ if __name__ == "__main__":
         default=None,
         metavar="N",
         help=(
-            "SVT-AV1-Essential --lp (LevelOfParallelism 0-6) per av1an worker. "
-            f"Default: {DEFAULT_LP} (uses Cores-2 workers and --set-thread-affinity 1 when --lp 1; "
-            "otherwise (Cores/2)-1 workers and --set-thread-affinity 2). "
-            "0 lets each worker auto-size to the whole CPU."
+            "Override SVT-AV1-Essential --lp (LevelOfParallelism 0-6) per av1an worker. "
+            f"Default: {DEFAULT_LP_1080} if height<={HEIGHT_4K}, else {DEFAULT_LP_4K}. "
+            "Workers and --set-thread-affinity scale automatically with --lp. "
+            "0 lets a single worker auto-size to the allowed CPUs."
+        ),
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Override av1an -w. Default scales with --lp after reserving the last "
+            f"{AV1AN_RESERVED_THREADS} logical CPUs (allowed//3 for --lp 2 at <={HEIGHT_4K}p, "
+            f"allowed//6 for --lp 4 at >{HEIGHT_4K}p → 10 and 5 on a 32-thread CPU)."
+        ),
+    )
+    parser.add_argument(
+        "--reserve-threads",
+        type=int,
+        default=AV1AN_RESERVED_THREADS,
+        metavar="N",
+        help=(
+            "Logical CPUs left free for the OS / remote access "
+            f"(default: {AV1AN_RESERVED_THREADS}; 32 threads → 30 allowed CPUs)."
         ),
     )
     parser.add_argument(
@@ -3559,4 +3638,6 @@ if __name__ == "__main__":
         no_norm=args.no_norm,
         no_font_clean=args.nofontsclean,
         lp=args.lp,
+        workers=args.workers,
+        reserved_threads=args.reserve_threads,
     )

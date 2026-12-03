@@ -53,7 +53,7 @@ The full list and `--check` commands are in the [tools README](../tools/).
 - `--norm-i` / `--norm-tp`: Loudness target and true-peak ceiling (defaults −18 LUFS when downmixing / −23 LUFS with `--no-downmix` or a `nodownmix` tag; −1.5 dBTP, LRA 50 LU).
 - `--no-norm`: Skip loudness normalization completely (single-pass audio encode).
 - `--nofontsclean` / `-nfc`: Keep every attached font.
-- `xav_automation.py` also supports `--workers`, `--lp`, `--reserve-threads`, `--no-taskset`, and `--check`.
+- `svt_opus_encoder.py` and `xav_automation.py` support `--workers`, `--lp`, and `--reserve-threads`; `xav_automation.py` also supports `--buff`, `--no-taskset`, and `--check`.
 
 ## Audio & Resume Behavior
 
