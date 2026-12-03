@@ -12,8 +12,8 @@
 # ≤1080p SDR: --preset 1. Above 1080p or HDR: --preset 2.
 # --crf 30 always (overrides Essential --quality medium, which would be CRF 35 above 1080p).
 # Resolution-aware parallelism (reserving the last 2 logical CPUs by default):
-# ≤1080p: --lp 2, allowed//3 workers, --set-thread-affinity 3 (10 workers on 32T).
-# >1080p: --lp 4, allowed//6 workers, --set-thread-affinity 6 (5 workers on 32T).
+# ≤1080p: --lp 2, allowed//2 workers, --set-thread-affinity 2 (15 workers on 32T).
+# >1080p: --lp 4, allowed//5 workers, --set-thread-affinity 5 (6 workers on 32T).
 # Audio: Stereo/mono AAC & Opus remuxed untouched; >2ch AAC & Opus remuxed when downmix is disabled,
 # or downmixed to stereo Opus when downmix is enabled. All other codecs are encoded to Opus via a
 # zero-temp-FLAC streaming pipeline (ffmpeg -> opusenc -> mkvmerge): layout-aware stereo downmix
@@ -76,11 +76,11 @@ DEFAULT_LP_4K = 4
 # Logical CPUs budgeted per av1an worker for each --lp level (0 → 1 worker).
 SVT_LP_CPUS_PER_WORKER = {
     1: 1,
-    2: 3,
-    3: 5,
-    4: 6,
-    5: 10,
-    6: 16,
+    2: 2,
+    3: 4,
+    4: 5,
+    5: 8,
+    6: 15,
 }
 TUNE_NAMES = {
     0: "VQ",
@@ -420,7 +420,7 @@ def av1an_worker_plan(
         target_affinity = allowed
         logic = "1 (--lp 0 auto-sizes)"
     else:
-        cpus_per_worker = SVT_LP_CPUS_PER_WORKER.get(resolved_lp, 3)
+        cpus_per_worker = SVT_LP_CPUS_PER_WORKER.get(resolved_lp, 2)
         default_workers = max(1, allowed // cpus_per_worker)
         target_affinity = cpus_per_worker
         logic = "allowed" if cpus_per_worker == 1 else f"allowed/{cpus_per_worker}"
@@ -3582,8 +3582,8 @@ if __name__ == "__main__":
         metavar="N",
         help=(
             "Override av1an -w. Default scales with --lp after reserving the last "
-            f"{AV1AN_RESERVED_THREADS} logical CPUs (allowed//3 for --lp 2 at <={HEIGHT_4K}p, "
-            f"allowed//6 for --lp 4 at >{HEIGHT_4K}p → 10 and 5 on a 32-thread CPU)."
+            f"{AV1AN_RESERVED_THREADS} logical CPUs (allowed//2 for --lp 2 at <={HEIGHT_4K}p, "
+            f"allowed//5 for --lp 4 at >{HEIGHT_4K}p → 15 and 6 on a 32-thread CPU)."
         ),
     )
     parser.add_argument(

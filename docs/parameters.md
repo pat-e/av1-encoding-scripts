@@ -225,7 +225,7 @@ av1an -i <vpy_script> -o <encoded_mkv> -n \
   -v "<svt_av1_encoder_parameters_above>"
 ```
 
-`<calculated_workers>` and `--set-thread-affinity` scale with `--lp` after reserving the last 2 logical CPUs (`--reserve-threads`): ≤1080p defaults to `--lp 2`, `allowed // 3` workers, `--set-thread-affinity 3` (`10` workers on 32 threads); >1080p defaults to `--lp 4`, `allowed // 6` workers, `--set-thread-affinity 6` (`5` workers on 32 threads). Override with `--lp` / `--workers`.
+`<calculated_workers>` and `--set-thread-affinity` scale with `--lp` after reserving the last 2 logical CPUs (`--reserve-threads`): ≤1080p defaults to `--lp 2`, `allowed // 2` workers, `--set-thread-affinity 2` (`15` workers on 32 threads); >1080p defaults to `--lp 4`, `allowed // 5` workers, `--set-thread-affinity 5` (`6` workers on 32 threads). Override with `--lp` / `--workers`.
 
 The VapourSynth script uses `ffms2.Source`, optional `std.CropAbs` when `--autocrop` is set, then `resize.Point` to `YUV420P10` with `matrix_in_s="709"` (SDR) or `"2020ncl"` (HDR).
 
@@ -242,7 +242,7 @@ taskset -c 0-<last_allowed> xav -e svt-av1 \
 - `taskset -c`: On Linux, pins xav to every logical CPU except the last two (32 threads → `0-29`). Override with `--reserve-threads`. Skip pinning with `--no-taskset`.
 - Windows 11 and Windows Server 2022 do not use `taskset`. The same CPU list is set with `SetProcessAffinityMask` while `xav` is still suspended, then it is resumed, so each SVT worker inherits the mask. The mask is one processor group, 64 logical CPUs at most. On a larger machine those extra CPUs stay free, and `--reserve-threads` still leaves the top of the group free. `-w` follows the CPUs inside the mask.
 - `--lp`: Defaults to `2` for ≤1080p and `4` for >1080p so SVT does not auto-size each encode to the whole CPU. Override with `--lp`.
-- `-w`: Scales with `--lp` (`allowed // 3` for `--lp 2`, `allowed // 6` for `--lp 4`; `1` for `--lp 0`). On a 32-thread CPU (`allowed = 30`): `10` workers for ≤1080p and `5` workers for >1080p. Override with `--workers`.
+- `-w`: Scales with `--lp` (`allowed // 2` for `--lp 2`, `allowed // 5` for `--lp 4`; `1` for `--lp 0`). On a 32-thread CPU (`allowed = 30`): `15` workers for ≤1080p and `6` workers for >1080p. Override with `--workers`.
 - `-b`: Extra pre-decoded chunks buffered ahead of workers. Defaults to `min(4, workers)` for ≤1080p and `min(3, workers)` for >1080p. Override with `--buff` (use `--buff 0` for 10-bit zero-copy).
 - `--preset`: Defaults to `1` for ≤1080p, `2` for >1080p (overridable via `--preset`).
 - `--tune`: Defaults to `2` (SSIM) (overridable via `--tune`).

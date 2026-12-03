@@ -11,16 +11,16 @@
 # Otherwise HandBrake: 1080p SDR → x264 / x264_10bit all-intra; 4K/HDR → x265_10bit.
 # Format convert: 12/16-bit → 10-bit; 4:2:2 / 4:4:4 / RGB → yuv420p10le.
 # ffmpeg is only a fallback if HandBrake produces an empty file.
-# 1080p or lower: -p "--preset 1 --tune 2 --crf 30 --lp 2"  -w <allowed//3>  -b 4 (capped at -w)
-# Above 1080p:    -p "--preset 2 --tune 2 --crf 30 --lp 4"  -w <allowed//6>  -b 3 (capped at -w)
+# 1080p or lower: -p "--preset 1 --tune 2 --crf 30 --lp 2"  -w <allowed//2>  -b 4 (capped at -w)
+# Above 1080p:    -p "--preset 2 --tune 2 --crf 30 --lp 4"  -w <allowed//5>  -b 3 (capped at -w)
 # --tune is SVT-AV1-Essential (default 2 = SSIM). --crf 30 always so Essential
 # does not apply --quality medium (CRF 35) above 1080p.
 # xav is pinned off the last two logical CPUs (32 threads → 0-29). Linux uses
 # taskset. Windows 11 / Server 2022 sets the same limit with a process
 # affinity mask before xav starts, so SVT workers inherit it. A Windows mask
 # names at most one processor group (64 logical CPUs); any CPU past that stays
-# free. Default workers scale with --lp (allowed//3 for --lp 2 → 10 workers at
-# <=1080p; allowed//6 for --lp 4 → 5 workers at >1080p on a 32-thread CPU).
+# free. Default workers scale with --lp (allowed//2 for --lp 2 → 15 workers at
+# <=1080p; allowed//5 for --lp 4 → 6 workers at >1080p on a 32-thread CPU).
 # Audio: Stereo/mono AAC & Opus remuxed untouched; >2ch AAC & Opus remuxed when downmix is disabled,
 # or downmixed to stereo Opus when downmix is enabled. All other codecs are encoded to Opus via a
 # zero-temp-FLAC streaming pipeline (ffmpeg -> opusenc -> mkvmerge): layout-aware stereo downmix
@@ -78,11 +78,11 @@ XAV_LP_4K = 4
 # Logical CPUs budgeted per xav worker for each --lp level (0 → 1 worker).
 XAV_LP_CPUS_PER_WORKER = {
     1: 1,
-    2: 3,
-    3: 5,
-    4: 6,
-    5: 10,
-    6: 16,
+    2: 2,
+    3: 4,
+    4: 5,
+    5: 8,
+    6: 15,
 }
 PRESET_1080 = 1
 PRESET_4K = 2
@@ -715,7 +715,7 @@ def xav_worker_count(allowed_cpus, lp=XAV_LP_1080):
     resolved_lp = max(0, min(6, int(XAV_LP_1080 if lp is None else lp)))
     if resolved_lp == 0:
         return 1
-    cpus_per_worker = XAV_LP_CPUS_PER_WORKER.get(resolved_lp, 3)
+    cpus_per_worker = XAV_LP_CPUS_PER_WORKER.get(resolved_lp, 2)
     return max(1, int(allowed_cpus) // cpus_per_worker)
 
 
@@ -723,7 +723,7 @@ def xav_worker_formula_label(lp):
     resolved_lp = max(0, min(6, int(lp)))
     if resolved_lp == 0:
         return "1 (--lp 0 auto-sizes)"
-    divisor = XAV_LP_CPUS_PER_WORKER.get(resolved_lp, 3)
+    divisor = XAV_LP_CPUS_PER_WORKER.get(resolved_lp, 2)
     return "allowed" if divisor == 1 else f"allowed/{divisor}"
 
 
@@ -3229,8 +3229,8 @@ if __name__ == "__main__":
         metavar="N",
         help=(
             "Override xav -w. Default scales with --lp after reserving the last "
-            f"{XAV_RESERVED_THREADS} logical CPUs (allowed//3 for --lp 2 at <={HEIGHT_4K}p, "
-            f"allowed//6 for --lp 4 at >{HEIGHT_4K}p → 10 and 5 on a 32-thread CPU)."
+            f"{XAV_RESERVED_THREADS} logical CPUs (allowed//2 for --lp 2 at <={HEIGHT_4K}p, "
+            f"allowed//5 for --lp 4 at >{HEIGHT_4K}p → 15 and 6 on a 32-thread CPU)."
         ),
     )
     parser.add_argument(
