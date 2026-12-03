@@ -3,9 +3,9 @@
 # mdegrain.py - standalone denoise. Output goes straight into the xav_automation.py queue.
 #
 # cd into a folder of MKVs and run `mdegrain.py`. For every *.mkv in that folder:
-#   1. If packets are not CFR, or MediaInfo says VFR: convert to CFR in-memory via
-#      ffms2 (fpsnum/fpsden) when possible; fall back to HandBrake --cfr --rate or
-#      ffmpeg -fps_mode cfr if timestamps are negative or FPS cannot be parsed.
+#   1. If packets are not CFR, or MediaInfo says VFR: convert to CFR with
+#      HandBrakeCLI --cfr --rate (ffmpeg -fps_mode cfr is the fallback). Same
+#      probe, FPS choice, and HandBrake-first workflow as xav_automation.py.
 #   2. Promote to 16-bit 4:2:0 (Spline36 for RGB/4:2:2/4:4:4; lossless bit-shift
 #      for 8/10/12-bit 4:2:0), run resolution-adaptive MDegrain2 (mvtools), then
 #      error-diffusion dither to yuv420p10le (the format xav always encodes).
@@ -24,7 +24,6 @@
 # ffmpeg, HandBrake, and mkvmerge inherit that mask.
 
 import argparse
-from fractions import Fraction
 import json
 import math
 import os
@@ -123,15 +122,6 @@ CHROMA_LOC_INFO = {
     "bottomleft": (4, None, "bottom_left"),
     "bottom": (5, None, "bottom"),
 }
-
-# Common NTSC decimal FPS -> exact rational (ffms2 CFR needs integer num/den).
-COMMON_NTSC_FPS = (
-    (24000 / 1001, (24000, 1001)),
-    (30000 / 1001, (30000, 1001)),
-    (48000 / 1001, (48000, 1001)),
-    (60000 / 1001, (60000, 1001)),
-    (120000 / 1001, (120000, 1001)),
-)
 
 _X264_10BIT = None
 
@@ -947,35 +937,8 @@ def intermediate_cfr_ok(path):
     return False, reason
 
 
-def fps_rational(raw):
-    """Parse an FPS string ('24000/1001', '23.976', '25') into (num, den) ints, or None."""
-    if not raw:
-        return None
-    text = str(raw).split()[0]
-    try:
-        if "/" in text:
-            num_s, den_s = text.split("/", 1)
-            num, den = int(round(float(num_s))), int(round(float(den_s)))
-            if num > 0 and den > 0:
-                frac = Fraction(num, den)
-                return frac.numerator, frac.denominator
-            return None
-        val = float(text)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(val) or val <= 0:
-        return None
-    for ntsc_val, pair in COMMON_NTSC_FPS:
-        if abs(val - ntsc_val) < 0.002:
-            return pair
-    if abs(val - round(val)) < 1e-4:
-        return int(round(val)), 1
-    frac = Fraction(val).limit_denominator(100000)
-    return frac.numerator, frac.denominator
-
-
 def run_handbrake_cfr(source_file, output_file, plan, target_fps):
-    """Video-only CFR fallback. Normal GOP, no fastdecode."""
+    """Video-only CFR intermediate via HandBrakeCLI. Normal GOP, no fastdecode."""
     if not shutil.which("HandBrakeCLI"):
         print("    - HandBrakeCLI is not in PATH.")
         return False
@@ -1060,12 +1023,11 @@ def make_cfr_intermediate(file_path, track, is_vfr, target_cfr_fps, plan, color)
 
 
 def prepare_cfr_source(file_path, track, is_vfr, target_cfr_fps, plan, color):
-    """Decide how MDegrain reads the source. Returns (denoise_path, ffms2_fps, cfr_converted).
+    """Decide how MDegrain reads the source. Returns (denoise_path, cfr_converted).
 
-    Packet-CFR and MediaInfo not VFR: read source directly without resampling.
-    VFR / failed CFR probe: prefer in-memory ffms2 CFR (fpsnum/fpsden, zero extra
-    temp file or generation loss). Fall back to HandBrake/ffmpeg temp CFR when
-    timestamps are negative or target FPS cannot be parsed.
+    Packet-CFR and MediaInfo not VFR: read the original file directly.
+    VFR / failed CFR probe: convert to CFR with HandBrakeCLI --cfr --rate first
+    (same proven workflow as xav_automation.py), with ffmpeg -fps_mode cfr as fallback.
     """
     true_cfr, cfr_reason, _nominal = probe_true_cfr(file_path, track)
     if true_cfr:
@@ -1076,16 +1038,10 @@ def prepare_cfr_source(file_path, track, is_vfr, target_cfr_fps, plan, color):
         print("    - MediaInfo VFR: CFR conversion required (probe cannot skip)")
     if true_cfr and not is_vfr:
         print("    - Denoise source is the original file.")
-        return file_path, None, False
-
-    raw_fps = video_fps(track, file_path) or target_cfr_fps
-    rat = fps_rational(raw_fps)
-    if rat and cfr_reason != "negative timestamp":
-        print(f"    - Converting to CFR in-memory via ffms2 at {rat[0]}/{rat[1]} fps (no extra intermediate).")
-        return file_path, rat, True
+        return file_path, False
 
     cfr_file = make_cfr_intermediate(file_path, track, is_vfr, target_cfr_fps, plan, color)
-    return cfr_file, None, True
+    return cfr_file, True
 
 
 def _known_color(value):
@@ -1469,7 +1425,7 @@ def degrain_params(height, thsad):
     }
 
 
-def build_degrain(path, cachefile, thsad, threads, track, color, ffms2_fps=None):
+def build_degrain(path, cachefile, thsad, threads, track, color):
     """Load source, promote to 16-bit 4:2:0, run MDegrain2, error-diffusion dither to 10-bit."""
     import vapoursynth as vs
     core = vs.core
@@ -1477,11 +1433,7 @@ def build_degrain(path, cachefile, thsad, threads, track, color, ffms2_fps=None)
     if core.max_cache_size > MAX_VS_CACHE_MIB:
         core.max_cache_size = MAX_VS_CACHE_MIB
 
-    src_kwargs = {"cachefile": str(cachefile)}
-    if ffms2_fps is not None:
-        src_kwargs["fpsnum"] = int(ffms2_fps[0])
-        src_kwargs["fpsden"] = int(ffms2_fps[1])
-    clip = core.ffms2.Source(str(path), **src_kwargs)
+    clip = core.ffms2.Source(str(path), cachefile=str(cachefile))
     work = conform_work_format(clip, track, color)
 
     params = degrain_params(work.height, thsad)
@@ -1680,23 +1632,12 @@ def process_file(file_path, thsad, threads):
         if src_fmt not in XAV_PIX_FMTS:
             print(f"    - Source pixels {src_fmt} are not yuv420p / yuv420p10le. Converting to 16-bit 4:2:0 before denoise.")
 
-        denoise_path, ffms2_fps, cfr_converted = prepare_cfr_source(
+        denoise_path, cfr_converted = prepare_cfr_source(
             file_path, track, is_vfr, target_cfr_fps, plan, color,
         )
 
         print(f"    - Indexing (ffms2) and building 16-bit MDegrain2 (thsad={thsad}, threads={threads})...")
-        try:
-            clip, out, deg = build_degrain(
-                denoise_path, ffindex, thsad, threads, track, color, ffms2_fps=ffms2_fps,
-            )
-        except Exception as exc:
-            if ffms2_fps is None:
-                raise
-            print(f"    - Warning: in-memory ffms2 CFR failed ({exc}). Falling back to HandBrake/ffmpeg CFR.")
-            ffindex.unlink(missing_ok=True)
-            denoise_path = make_cfr_intermediate(file_path, track, is_vfr, target_cfr_fps, plan, color)
-            ffms2_fps = None
-            clip, out, deg = build_degrain(denoise_path, ffindex, thsad, threads, track, color)
+        clip, out, deg = build_degrain(denoise_path, ffindex, thsad, threads, track, color)
         print(
             f"    - Denoise clip: {clip.width}x{clip.height} {clip.format.name} -> YUV420P16 -> {plan['pix_fmt']}, "
             f"pel={deg['pel']}, blksize={deg['blksize']}/{deg['overlap']}, "
@@ -1717,19 +1658,13 @@ def process_file(file_path, thsad, threads):
         print("Checking output...")
         out_id = run_json(["mkvmerge", "-J", safe_path_arg(muxed)])
         out_frames = count_video_packets(muxed)
-        if ffms2_fps is not None:
+        denoise_frames = count_video_packets(denoise_path)
+        print(f"    - Frames: denoise source {denoise_frames}, ffms2 {out.num_frames}, output {out_frames}")
+        if not (out_frames == denoise_frames == out.num_frames):
+            raise RuntimeError("frame count mismatch against the denoise source")
+        if cfr_converted and denoise_path != file_path:
             src_frames = count_video_packets(file_path)
-            print(f"    - Frames: source {src_frames}, ffms2 CFR {out.num_frames}, output {out_frames}")
-            if out_frames != out.num_frames:
-                raise RuntimeError("frame count mismatch against ffms2 CFR clip")
-        else:
-            denoise_frames = count_video_packets(denoise_path)
-            print(f"    - Frames: denoise source {denoise_frames}, ffms2 {out.num_frames}, output {out_frames}")
-            if not (out_frames == denoise_frames == out.num_frames):
-                raise RuntimeError("frame count mismatch against the denoise source")
-            if cfr_converted and denoise_path != file_path:
-                src_frames = count_video_packets(file_path)
-                print(f"    - VFR/CFR frame counts differ as expected: source {src_frames}, CFR {denoise_frames}")
+            print(f"    - VFR/CFR frame counts differ as expected: source {src_frames}, CFR {denoise_frames}")
         src_dur = container_duration(src_id)
         out_dur = container_duration(out_id)
         frame_dur = out.fps_den / out.fps_num if out.fps_num else 0.04
@@ -1830,7 +1765,7 @@ def check_environment(report_only=False):
         state = "MISSING" if tool in tool_missing else "OK"
         print(f"  {state:7} {tool}")
     hb_state = "OK" if handbrake else "MISSING"
-    print(f"  {hb_state:7} HandBrakeCLI (optional; fallback if ffms2 CFR fails)")
+    print(f"  {hb_state:7} HandBrakeCLI (used for VFR / failed CFR probes; ffmpeg is the fallback)")
     if loaded is None:
         print("  MISSING vapoursynth (Python package)")
     else:
@@ -1949,9 +1884,8 @@ if __name__ == "__main__":
 Denoise every MKV in the current folder, one file at a time.
 
 For each *.mkv:
-  1. VFR, or a failed packet-CFR probe, is converted to CFR in-memory via
-     ffms2 (fpsnum/fpsden). HandBrake --cfr --rate and ffmpeg are fallbacks
-     when timestamps are negative or FPS cannot be parsed.
+  1. VFR, or a failed packet-CFR probe, is converted to CFR with HandBrakeCLI
+     --cfr --rate (ffmpeg -fps_mode cfr is the fallback), matching xav_automation.py.
   2. Sources are promoted to 16-bit 4:2:0 (Spline36 for RGB/4:2:2/4:4:4),
      denoised with resolution-adaptive MDegrain2 (mvtools, truemotion=0,
      thsadc = thsad // 2), and error-diffusion dithered to yuv420p10le.

@@ -16,7 +16,7 @@ Denoise every MKV in the current folder with 16-bit MDegrain2 (mvtools) and erro
 
 For each `*.mkv`:
 
-1. If packets are not CFR, or MediaInfo says VFR, convert to CFR in-memory via `ffms2` (`fpsnum`/`fpsden`, avoiding an extra temp file and generation loss). HandBrake `--cfr --rate` and ffmpeg `-fps_mode cfr` are fallbacks when timestamps are negative or FPS cannot be parsed.
+1. If packets are not CFR, or MediaInfo says VFR, convert to CFR with `HandBrakeCLI --cfr --rate` (`ffmpeg -fps_mode cfr` is the fallback), matching `xav_automation.py`. True CFR files skip this step and read the source directly.
 2. Promote to 16-bit 4:2:0 (`Spline36` for RGB/GRAY/4:2:2/4:4:4; lossless bit-shift for 8/10/12-bit 4:2:0), run resolution-adaptive MDegrain2 (`pel=2, blksize=8/4` for SD ≤576p; `pel=2, blksize=16/8` for 720p/1080p; `pel=1, blksize=32/16` for >1080p; `rfilter=4`, `truemotion=0`, plus a 2-pass `RemoveGrain(mode=12)` search prefilter for `thsad >= 350` or >1080p), then error-diffusion dither to `yuv420p10le`. Output is always 10-bit `yuv420p10le` (never 12-bit/16-bit/4:2:2/4:4:4/RGB). Default luma strength is `thsad` 250 (`--low` is 150, `--high` is 350, or `--thsad N`); chroma strength `thsadc` is half of `thsad`.
 3. Encode to visually transparent `yuv420p10le` (normal GOP, no `-tune fastdecode` bloat). See the table below.
 4. mkvmerge: the new video first, then audio, subtitles, chapters, and attachments from the source.
