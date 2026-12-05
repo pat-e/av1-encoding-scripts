@@ -239,8 +239,8 @@ taskset -c 0-<last_allowed> xav -e svt-av1 \
   <intermediate_file> \
   <encoded_video_file>
 ```
-- `taskset -c`: On Linux, pins xav to every logical CPU except the last two (32 threads → `0-29`). Override with `--reserve-threads`. Skip pinning with `--no-taskset`.
-- Windows 11 and Windows Server 2022 do not use `taskset`. The same CPU list is set with `SetProcessAffinityMask` while `xav` is still suspended, then it is resumed, so each SVT worker inherits the mask. The mask is one processor group, 64 logical CPUs at most. On a larger machine those extra CPUs stay free, and `--reserve-threads` still leaves the top of the group free. `-w` follows the CPUs inside the mask.
+- `taskset -c`: Pins xav to every logical CPU except the last two (32 threads → `0-29`). Override with `--reserve-threads`. Skip pinning with `--no-taskset`. (`xav_automation.py` is Linux-only; on Windows, run under Arch Linux or WSL with Arch Linux such as `cachyos-wsl`.)
+- Progress UI: By default, `xav` runs inside a PTY wrapper that keeps a single updating inline progress line and prints/logs `xav`'s `DONE` summary box without switching to the alternate screen. Pass `--xav-tui` to use `xav`'s native fullscreen alternate-screen TUI instead.
 - `--lp`: Defaults to `2` for ≤1080p and `4` for >1080p so SVT does not auto-size each encode to the whole CPU. Override with `--lp`.
 - `-w`: Scales with `--lp` (`allowed // 2` for `--lp 2`, `allowed // 5` for `--lp 4`; `1` for `--lp 0`). On a 32-thread CPU (`allowed = 30`): `15` workers for ≤1080p and `6` workers for >1080p. Override with `--workers`.
 - `-b`: Extra pre-decoded chunks buffered ahead of workers. Defaults to `min(4, workers)` for ≤1080p and `min(3, workers)` for >1080p. Override with `--buff` (use `--buff 0` for 10-bit zero-copy).

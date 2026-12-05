@@ -15,12 +15,13 @@
 # Above 1080p:    -p "--preset 2 --tune 2 --crf 30 --lp 4"  -w <allowed//5>  -b 3 (capped at -w)
 # --tune is SVT-AV1-Essential (default 2 = SSIM). --crf 30 always so Essential
 # does not apply --quality medium (CRF 35) above 1080p.
-# xav is pinned off the last two logical CPUs (32 threads → 0-29). Linux uses
-# taskset. Windows 11 / Server 2022 sets the same limit with a process
-# affinity mask before xav starts, so SVT workers inherit it. A Windows mask
-# names at most one processor group (64 logical CPUs); any CPU past that stays
-# free. Default workers scale with --lp (allowed//2 for --lp 2 → 15 workers at
+# xav is pinned off the last two logical CPUs (32 threads → 0-29) via taskset.
+# Linux-only (Arch Linux / derivatives, or WSL with Arch Linux such as cachyos-wsl).
+# Default workers scale with --lp (allowed//2 for --lp 2 → 15 workers at
 # <=1080p; allowed//5 for --lp 4 → 6 workers at >1080p on a 32-thread CPU).
+# By default xav runs inside a PTY wrapper that keeps a single updating inline
+# progress line plus xav's DONE summary box so terminal scrollback is never cleared
+# (pass --xav-tui to use xav's native alternate-screen fullscreen TUI instead).
 # Audio: Stereo/mono AAC & Opus remuxed untouched; >2ch AAC & Opus remuxed when downmix is disabled,
 # or downmixed to stereo Opus when downmix is enabled. All other codecs are encoded to Opus via a
 # zero-temp-FLAC streaming pipeline (ffmpeg -> opusenc -> mkvmerge): layout-aware stereo downmix
@@ -44,7 +45,9 @@ import json
 import math
 import os
 import re
+import select
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -57,7 +60,7 @@ from pathlib import Path
 
 REQUIRED_TOOLS = [
     "ffmpeg", "ffprobe", "mkvmerge", "mkvextract", "mkvpropedit",
-    "opusenc", "mediainfo", "xav", "HandBrakeCLI",
+    "opusenc", "mediainfo", "xav", "HandBrakeCLI", "taskset",
 ]
 DIR_COMPLETED = Path("completed")
 DIR_ORIGINAL = Path("original")
@@ -70,8 +73,7 @@ XAV_ENCODER = "svt-av1"
 XAV_BUFF_1080 = 4
 XAV_BUFF_4K = 3
 # Leave the last N logical CPUs for the OS / desktop / ssh. xav is pinned to
-# 0..(cpu_count - N - 1). On a 32-thread CPU that is 0-29. Windows can only
-# express this for one group of at most 64 logical CPUs.
+# 0..(cpu_count - N - 1) via taskset. On a 32-thread CPU that is 0-29.
 XAV_RESERVED_THREADS = 2
 # Resolution-aware SVT-AV1-Essential LevelOfParallelism (--lp) per xav worker.
 # 0 = auto-size a single SVT instance to the whole CPU.
@@ -298,6 +300,18 @@ class _AudioProgress:
         self.last_len = 0
 
 
+def ensure_supported_os():
+    """xav_automation.py targets Linux (taskset + PTY). Exit clearly on Windows."""
+    if sys.platform == "win32" or os.name == "nt":
+        print(
+            "ERROR: xav_automation.py does not support native Windows.\n"
+            "Please run it on Arch Linux (or an Arch derivative such as CachyOS),\n"
+            "or under WSL with Arch Linux (for example, cachyos-wsl).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
 def fonttools_available():
     try:
         import fontTools.ttLib  # noqa: F401
@@ -307,10 +321,7 @@ def fonttools_available():
 
 
 def required_tools():
-    """taskset is the Linux pin. Windows sets the mask from Python."""
-    if sys.platform == "win32":
-        return list(REQUIRED_TOOLS)
-    return REQUIRED_TOOLS + ["taskset"]
+    return list(REQUIRED_TOOLS)
 
 
 def _ffmpeg_has_soxr():
@@ -394,55 +405,296 @@ def run_cmd(cmd, capture_output=False, check=True):
     subprocess.run(cmd, check=check)
 
 
-def run_pinned_windows(args, mask):
-    """Start xav suspended, pin it, then resume so every SVT worker inherits the mask."""
-    import ctypes
-    import _winapi
-    from ctypes import wintypes
+_ANSI_CSI_RE = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])")
+_ANSI_INCOMPLETE_TAIL_RE = re.compile(r"\x1b(?:\[[0-9;?]*)?$")
+_XAV_PHASE_RE = re.compile(r"^(\d{2,}:\d{2}(?::\d{2})?)\s+([A-Z][A-Z0-9_-]*):\s+\[[^\]]+\]")
+_XAV_ENCODE_RE = re.compile(r"^(\d{2,}:\d{2}(?::\d{2})?)\s+\[\d+/\d+\]\s+\[[^\]]+\]")
+_XAV_WORKER_RE = re.compile(r"^\[\d+\]\s+\[[^\]]+\]")
+_ALT_ENTER_CODES = {("?1049", "h"), ("?47", "h"), ("?1047", "h")}
+_ALT_EXIT_CODES = {("?1049", "l"), ("?47", "l"), ("?1047", "l")}
+_ALT_BREAK_FINALS = set("HfJKABCDEFGsu")
 
-    if not mask:
-        raise RuntimeError("Windows affinity mask is empty.")
-    exe = shutil.which(args[0])
-    if not exe:
-        raise FileNotFoundError(args[0])
-    cmdline = subprocess.list2cmdline([exe, *args[1:]])
-    hp, ht, _pid, _tid = _winapi.CreateProcess(
-        exe,
-        cmdline,
-        None,
-        None,
-        0,
-        0x00000004,  # CREATE_SUSPENDED
-        None,
-        None,
-        subprocess.STARTUPINFO(),
-    )
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
-    kernel32.SetProcessAffinityMask.restype = wintypes.BOOL
-    kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
-    kernel32.ResumeThread.restype = wintypes.DWORD
-    try:
-        if not kernel32.SetProcessAffinityMask(hp, ctypes.c_size_t(int(mask))):
-            _winapi.TerminateProcess(hp, 1)
-            raise ctypes.WinError(ctypes.get_last_error())
-        if kernel32.ResumeThread(ht) == 0xFFFFFFFF:
-            _winapi.TerminateProcess(hp, 1)
-            raise ctypes.WinError(ctypes.get_last_error())
+
+def _write_console_and_log(colored_text):
+    """Write colored text to the real TTY (if any) and ANSI-stripped text to the log."""
+    if not colored_text:
+        return
+    plain_text = _ANSI_CSI_RE.sub("", colored_text)
+    out = sys.stdout
+    if isinstance(out, Tee):
+        for f in out.files:
+            try:
+                is_tty = getattr(f, "isatty", lambda: False)()
+                f.write(colored_text if is_tty else plain_text)
+                f.flush()
+            except Exception:
+                pass
+    else:
+        is_tty = getattr(out, "isatty", lambda: False)()
+        out.write(colored_text if is_tty else plain_text)
+        out.flush()
+
+
+class _XavInlineProgress:
+    """Translate xav's alternate-screen PTY output into a single scrollable inline line.
+
+    Everything xav draws inside the alternate screen (?1049h..?1049l) is rendered as a
+    single updating \\r line (CROP / SCD / encode / MUX / SCAN) without ever entering
+    the alternate buffer or clearing scrollback. Everything xav prints outside the
+    alternate screen (startup errors and the final DONE summary box) is forwarded cleanly
+    to the console (with colors on TTY) and written plain-text to the log file.
+    """
+
+    def __init__(self):
+        self.tty = tty_stream()
+        self.in_alt = False
+        self.pending_esc = ""
+        self.alt_buf = ""
+        self.normal_buf = ""
+        self.last_phase = None
+        self.last_msg = ""
+        self.last_len = 0
+        self.last_draw = 0.0
+        self.emitted_normal_text = False
+        self.alt_recent_lines = []
+
+    def feed(self, text, final=False):
+        if not text and not final:
+            return
+        data = self.pending_esc + text
+        self.pending_esc = ""
+        if not final and data:
+            m_tail = _ANSI_INCOMPLETE_TAIL_RE.search(data)
+            if m_tail:
+                self.pending_esc = m_tail.group(0)
+                data = data[: m_tail.start()]
+
+        pos = 0
+        for m in _ANSI_CSI_RE.finditer(data):
+            if m.start() > pos:
+                self._feed_plain(data[pos : m.start()])
+            params, cmd = m.group(1), m.group(2)
+            key = (params, cmd)
+            if key in _ALT_ENTER_CODES:
+                self._flush_normal(final=True)
+                self.in_alt = True
+                self.alt_buf = ""
+            elif key in _ALT_EXIT_CODES:
+                self._flush_alt_buf()
+                self.in_alt = False
+                self.clear()
+            elif self.in_alt:
+                if cmd in _ALT_BREAK_FINALS:
+                    self._flush_alt_buf()
+            else:
+                if cmd == "m":
+                    self.normal_buf += m.group(0)
+            pos = m.end()
+
+        if pos < len(data):
+            self._feed_plain(data[pos:])
+
+        if self.in_alt and self.alt_buf:
+            self._handle_alt_line(self.alt_buf, commit=False)
+        if not self.in_alt:
+            self._flush_normal(final=final)
+        if final:
+            if self.in_alt:
+                self._flush_alt_buf()
+                self.in_alt = False
+            self.clear()
+            self._flush_normal(final=True)
+
+    def _feed_plain(self, text):
+        if not text:
+            return
+        if not self.in_alt:
+            self.normal_buf += text
+            return
+        for ch in text:
+            if ch in ("\r", "\n"):
+                self._flush_alt_buf()
+            else:
+                self.alt_buf += ch
+
+    def _flush_alt_buf(self):
+        if self.alt_buf:
+            self._handle_alt_line(self.alt_buf, commit=True)
+            self.alt_buf = ""
+
+    def _record_alt_line(self, line):
+        if not line:
+            return
+        if self.alt_recent_lines and self.alt_recent_lines[-1] == line:
+            return
+        self.alt_recent_lines.append(line)
+        if len(self.alt_recent_lines) > 30:
+            self.alt_recent_lines.pop(0)
+
+    def _handle_alt_line(self, raw_line, commit=True):
+        line = " ".join(raw_line.strip().split())
+        if not line:
+            return
+        m_phase = _XAV_PHASE_RE.match(line)
+        if m_phase:
+            if commit:
+                self._record_alt_line(line)
+            self._draw(m_phase.group(2), line, force=("100%" in line))
+            return
+        if _XAV_ENCODE_RE.match(line):
+            if commit:
+                self._record_alt_line(line)
+            self._draw("ENCODE", line, force=("100%" in line))
+            return
+        if _XAV_WORKER_RE.match(line):
+            return
+        if commit:
+            self._record_alt_line(line)
+
+    def _draw(self, phase, line, force=False):
+        if not self.tty:
+            return
+        now = time.monotonic()
+        phase_changed = phase != self.last_phase
+        if not force and not phase_changed and (now - self.last_draw < 0.15):
+            return
+        msg = f"    xav: {line}"
+        cols = shutil.get_terminal_size(fallback=(80, 24)).columns
+        if cols > 10 and len(msg) >= cols:
+            msg = msg[: cols - 1]
+        if msg == self.last_msg and not phase_changed:
+            return
+        pad = max(0, self.last_len - len(msg))
         try:
-            waited = _winapi.WaitForSingleObject(hp, _winapi.INFINITE)
-        except KeyboardInterrupt:
-            _winapi.TerminateProcess(hp, 1)
-            raise
-        if waited != _winapi.WAIT_OBJECT_0:
-            _winapi.TerminateProcess(hp, 1)
-            raise OSError(f"waiting for xav failed (status {waited})")
-        code = _winapi.GetExitCodeProcess(hp)
+            self.tty.write(f"\r{msg}{' ' * pad}")
+            self.tty.flush()
+        except Exception:
+            pass
+        self.last_phase = phase
+        self.last_msg = msg
+        self.last_len = len(msg)
+        self.last_draw = now
+
+    def _flush_normal(self, final=False):
+        if not self.normal_buf:
+            return
+        buf = self.normal_buf
+        carry = ""
+        if not final and buf.endswith("\r"):
+            carry = "\r"
+            buf = buf[:-1]
+        self.normal_buf = carry
+        if not buf:
+            return
+        cleaned = buf.replace("\r\n", "\n").replace("\r", "\n")
+        if _ANSI_CSI_RE.sub("", cleaned).strip():
+            self.emitted_normal_text = True
+        _write_console_and_log(cleaned)
+
+    def clear(self):
+        if not self.tty or not self.last_len:
+            return
+        try:
+            self.tty.write(f"\r{' ' * self.last_len}\r")
+            self.tty.flush()
+        except Exception:
+            pass
+        self.last_len = 0
+        self.last_msg = ""
+
+
+def run_xav_inline(args, workers=1):
+    """Run xav inside a PTY so it renders cleanly while keeping terminal scrollback intact."""
+    import fcntl
+    import pty
+    import termios
+
+    master_fd, slave_fd = pty.openpty()
+    pty_rows = max(40, int(workers or 1) + 16)
+    pty_cols = 140
+    try:
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", pty_rows, pty_cols, 0, 0))
+    except OSError:
+        pass
+
+    env = os.environ.copy()
+    env.setdefault("TERM", "xterm-256color")
+    progress = _XavInlineProgress()
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except Exception:
+        os.close(slave_fd)
+        os.close(master_fd)
+        raise
+    os.close(slave_fd)
+
+    try:
+        while True:
+            r, _, _ = select.select([master_fd], [], [], 0.2)
+            if r:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                progress.feed(decoder.decode(chunk, final=False), final=False)
+            elif proc.poll() is not None:
+                while True:
+                    r2, _, _ = select.select([master_fd], [], [], 0.05)
+                    if not r2:
+                        break
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        break
+                    progress.feed(decoder.decode(chunk, final=False), final=False)
+                break
+        progress.feed(decoder.decode(b"", final=True), final=True)
+    except KeyboardInterrupt:
+        progress.clear()
+        try:
+            os.killpg(proc.pid, signal.SIGINT)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            proc.wait()
+        raise
     finally:
-        _winapi.CloseHandle(ht)
-        _winapi.CloseHandle(hp)
-    if code != 0:
-        raise subprocess.CalledProcessError(code, args)
+        progress.clear()
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+
+    ret = proc.wait()
+    if ret != 0:
+        if not progress.emitted_normal_text and progress.alt_recent_lines:
+            print("    - xav output before exit:")
+            for line in progress.alt_recent_lines:
+                print(f"      {line}")
+        raise subprocess.CalledProcessError(ret, args)
 
 
 def run_ffmpeg_logged(args):
@@ -695,112 +947,17 @@ def logical_cpu_count():
         return len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
         pass
-    if sys.platform == "win32":
-        total = windows_active_processor_count()
-        if total:
-            return total
     return os.cpu_count() or 1
 
 
-def mask_reserving_high_cpus(system_mask, reserved):
-    """Clear the highest `reserved` set bits. Too large a reserve keeps the mask."""
-    system_mask = int(system_mask)
-    reserved = max(0, int(reserved))
-    if system_mask <= 0 or reserved <= 0:
-        return system_mask
-    bits = [i for i in range(system_mask.bit_length()) if system_mask & (1 << i)]
-    if reserved >= len(bits):
-        return system_mask
-    mask = 0
-    for bit in bits[:-reserved]:
-        mask |= 1 << bit
-    return mask
-
-
-def format_cpu_list(cpus):
-    cpus = sorted(int(cpu) for cpu in cpus)
-    if not cpus:
-        return ""
-    ranges = []
-    start = prev = cpus[0]
-    for cpu in cpus[1:]:
-        if cpu == prev + 1:
-            prev = cpu
-            continue
-        ranges.append(str(start) if start == prev else f"{start}-{prev}")
-        start = prev = cpu
-    ranges.append(str(start) if start == prev else f"{start}-{prev}")
-    return ",".join(ranges)
-
-
-def cpus_from_mask(mask):
-    mask = int(mask)
-    return [i for i in range(mask.bit_length()) if mask & (1 << i)]
-
-
-def windows_active_processor_count():
-    """All logical CPUs, including ones outside this process's processor group."""
-    import ctypes
-    from ctypes import wintypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.GetActiveProcessorCount.argtypes = [wintypes.WORD]
-    kernel32.GetActiveProcessorCount.restype = wintypes.DWORD
-    count = kernel32.GetActiveProcessorCount(0xFFFF)  # ALL_PROCESSOR_GROUPS
-    return int(count)
-
-
-def windows_process_affinity_mask():
-    """This process's affinity in its primary group. 0 if the query fails.
-
-    One mask is at most 64 bits. On Windows 11 and Server 2022 a machine with
-    more than 64 logical CPUs still reports only that group here.
-    """
-    import ctypes
-    from ctypes import wintypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-    kernel32.GetProcessAffinityMask.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(ctypes.c_size_t),
-        ctypes.POINTER(ctypes.c_size_t),
-    ]
-    kernel32.GetProcessAffinityMask.restype = wintypes.BOOL
-    process_mask = ctypes.c_size_t()
-    system_mask = ctypes.c_size_t()
-    if not kernel32.GetProcessAffinityMask(
-        kernel32.GetCurrentProcess(),
-        ctypes.byref(process_mask),
-        ctypes.byref(system_mask),
-    ):
-        return 0
-    return int(process_mask.value or system_mask.value)
-
-
 def xav_cpu_plan(reserved=XAV_RESERVED_THREADS):
-    """Return cpu list, allowed count, machine total, and the Windows mask.
+    """Return taskset cpu_list, allowed count, and machine total logical CPUs.
 
-    The last `reserved` logical CPUs stay free. Too few CPUs → use all of the
-    pinnable set rather than an empty affinity set. On Windows the pinnable
-    set is one processor group (the process affinity mask).
+    The last `reserved` logical CPUs stay free. Too few CPUs → use all CPUs
+    rather than an empty affinity set.
     """
     total = max(1, logical_cpu_count())
     reserved = max(0, int(reserved))
-    if sys.platform == "win32":
-        visible = windows_process_affinity_mask()
-        if not visible:
-            pinnable = min(total, 64)
-            visible = (1 << pinnable) - 1
-        mask = mask_reserving_high_cpus(visible, reserved)
-        allowed = mask.bit_count() or 1
-        cpu_list = format_cpu_list(cpus_from_mask(mask)) or "0"
-        return {
-            "cpu_list": cpu_list,
-            "allowed": allowed,
-            "total": total,
-            "mask": mask,
-        }
     allowed = total - reserved
     if allowed < 1:
         allowed = total
@@ -809,7 +966,6 @@ def xav_cpu_plan(reserved=XAV_RESERVED_THREADS):
         "cpu_list": cpu_list,
         "allowed": allowed,
         "total": total,
-        "mask": None,
     }
 
 
@@ -817,11 +973,6 @@ def affinity_log_line(plan):
     total = plan["total"]
     allowed = plan["allowed"]
     left = total - allowed
-    if sys.platform == "win32":
-        return (
-            f"Windows CPUs {plan['cpu_list']} "
-            f"({total} logical CPUs, {allowed} allowed, {left} left free)"
-        )
     return (
         f"taskset -c {plan['cpu_list']}  "
         f"({total} logical CPUs, last {left} reserved)"
@@ -3024,6 +3175,7 @@ def run_xav(
     use_taskset=True,
     lp_override=None,
     buff_override=None,
+    xav_tui=False,
 ):
     if file_is_usable(xav_output):
         print(f"    - Reusing existing xav output (resume): {xav_output}")
@@ -3064,14 +3216,14 @@ def run_xav(
         str(xav_input),
         str(xav_output),
     ]
-    if use_taskset and sys.platform != "win32":
+    if use_taskset:
         xav_args = ["taskset", "-c", plan["cpu_list"]] + xav_args
     print("    - Starting xav (this will take a long time)...")
     print(f"    - xav command: {' '.join(xav_args)}")
-    if use_taskset and sys.platform == "win32":
-        run_pinned_windows(xav_args, plan["mask"])
-    else:
+    if xav_tui:
         run_cmd(xav_args)
+    else:
+        run_xav_inline(xav_args, workers=workers)
     if not file_is_usable(xav_output):
         raise RuntimeError(f"xav finished but output is missing or empty: {xav_output}")
 
@@ -3142,21 +3294,17 @@ def main(
     use_taskset=True,
     lp=None,
     buff=None,
+    xav_tui=False,
 ):
+    ensure_supported_os()
     if check_only:
         plan = xav_cpu_plan(reserved_threads)
         allowed_cpus = plan["allowed"]
         total_cpus = plan["total"]
-        if sys.platform == "win32":
-            pin = (
-                f"Windows CPUs {plan['cpu_list']} ({allowed_cpus} allowed, "
-                f"{total_cpus - allowed_cpus} of {total_cpus} left free)"
-            )
-        else:
-            pin = (
-                f"taskset -c {plan['cpu_list']} ({allowed_cpus} allowed, "
-                f"last {total_cpus - allowed_cpus} reserved)"
-            )
+        pin = (
+            f"taskset -c {plan['cpu_list']} ({allowed_cpus} allowed, "
+            f"last {total_cpus - allowed_cpus} reserved)"
+        )
         print(
             f"xav CPU plan: {total_cpus} logical CPUs, {pin}"
             + ("" if use_taskset else " (--no-taskset)")
@@ -3261,6 +3409,7 @@ def main(
                 use_taskset=use_taskset,
                 lp_override=lp,
                 buff_override=buff,
+                xav_tui=xav_tui,
             )
 
             audio_temp_dir = None
@@ -3443,16 +3592,23 @@ if __name__ == "__main__":
         metavar="N",
         help=(
             "Logical CPUs at the high end that xav must not use "
-            f"(default: {XAV_RESERVED_THREADS}; 32 threads → CPUs 0-29). "
-            "On Windows the mask covers one group of at most 64; further CPUs stay free too."
+            f"(default: {XAV_RESERVED_THREADS}; 32 threads → CPUs 0-29)."
         ),
     )
     parser.add_argument(
         "--no-taskset",
         action="store_true",
         help=(
-            "Do not pin xav (skips taskset on Linux, the affinity mask on Windows). "
+            "Do not pin xav with taskset. "
             "Workers still use the reserved-CPU formula unless --workers is set."
+        ),
+    )
+    parser.add_argument(
+        "--xav-tui",
+        action="store_true",
+        help=(
+            "Use xav's native fullscreen alternate-screen TUI instead of the default "
+            "inline single-line progress wrapper (which keeps terminal scrollback intact)."
         ),
     )
     parser.add_argument(
@@ -3499,4 +3655,5 @@ if __name__ == "__main__":
         use_taskset=not args.no_taskset,
         lp=args.lp,
         buff=args.buff,
+        xav_tui=args.xav_tui,
     )

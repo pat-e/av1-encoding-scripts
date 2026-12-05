@@ -32,7 +32,7 @@ xav_automation.py
 
 **Requires in `PATH`:** `ffmpeg`, `ffprobe`, `mkvmerge`, `mkvextract`, `mkvpropedit`, `opusenc`, `mediainfo`, `HandBrakeCLI`.
 
-- **xav (`xav_automation.py`)**: Needs `xav` built with SVT-AV1-Essential. Linux also needs `taskset` (`util-linux`) to pin the encode off the last two logical CPUs. On Windows 11 and Windows Server 2022 the same pin is a process affinity mask, with no extra tool (that mask names at most 64 logical CPUs; any beyond that stay free).
+- **xav (`xav_automation.py`)**: Linux-only (run on Arch Linux / derivatives, or WSL with Arch Linux such as `cachyos-wsl`). Needs `xav` built with SVT-AV1-Essential and `taskset` (`util-linux`) to pin the encode off the last two logical CPUs.
 - **Av1an scripts (`svt_opus_encoder.py`, `aom_opus_encoder.py`)**: Also need `av1an`, `ffmsindex`, and VapourSynth.
 - **Subtitle font cleanup (optional)**: Python [fonttools](https://github.com/fonttools/fonttools) (Arch: `python-fonttools`, otherwise `pip install fonttools`). Without it, unused-font cleanup is skipped and every font stays attached.
 
@@ -56,7 +56,7 @@ The full list and `--check` commands are in the [tools README](../tools/).
 - `--norm-i` / `--norm-tp`: Loudness target and true-peak ceiling (defaults −18 LUFS when downmixing / −23 LUFS with `--no-downmix` or a `nodownmix` tag; −1.5 dBTP, LRA 50 LU).
 - `--no-norm`: Skip loudness normalization completely (single-pass audio encode).
 - `--nofontsclean` / `-nfc`: Keep every attached font.
-- `svt_opus_encoder.py` and `xav_automation.py` support `--workers`, `--lp`, and `--reserve-threads`; `xav_automation.py` also supports `--buff`, `--no-taskset`, and `--check`.
+- `svt_opus_encoder.py` and `xav_automation.py` support `--workers`, `--lp`, and `--reserve-threads`; `xav_automation.py` also supports `--buff`, `--no-taskset`, `--xav-tui`, and `--check`.
 
 ## Audio & Resume Behavior
 
