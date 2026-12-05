@@ -264,21 +264,41 @@ def track_summary(identify):
     rows = []
     for t in identify.get("tracks", []):
         p = t.get("properties", {})
-        rows.append((
-            t["type"],
-            t["codec"],
-            p.get("language_ietf") or p.get("language"),
-            p.get("track_name"),
-            bool(p.get("default_track", False)),
-            bool(p.get("forced_track", False)),
-            bool(p.get("enabled_track", True)),
-            bool(p.get("flag_hearing_impaired", False)),
-            bool(p.get("flag_visual_impaired", False)),
-            bool(p.get("flag_text_descriptions", False)),
-            bool(p.get("flag_original", False)),
-            bool(p.get("flag_commentary", False)),
-        ))
+        rows.append({
+            "type": t["type"],
+            "codec": t["codec"],
+            "language": p.get("language"),
+            "language_ietf": p.get("language_ietf"),
+            "track_name": p.get("track_name"),
+            "default_track": bool(p.get("default_track", False)),
+            "forced_track": bool(p.get("forced_track", False)),
+            "enabled_track": bool(p.get("enabled_track", True)),
+            "flag_hearing_impaired": bool(p.get("flag_hearing_impaired", False)),
+            "flag_visual_impaired": bool(p.get("flag_visual_impaired", False)),
+            "flag_text_descriptions": bool(p.get("flag_text_descriptions", False)),
+            "flag_original": bool(p.get("flag_original", False)),
+            "flag_commentary": bool(p.get("flag_commentary", False)),
+        })
     return rows
+
+
+def tracks_match(src_id, out_id):
+    """Compare tracks, allowing mkvmerge to add BCP-47 language_ietf on legacy MKVs."""
+    src_rows, out_rows = track_summary(src_id), track_summary(out_id)
+    if len(src_rows) != len(out_rows):
+        return False, src_rows, out_rows
+    strict_keys = (
+        "type", "codec", "language", "track_name",
+        "default_track", "forced_track", "enabled_track",
+        "flag_hearing_impaired", "flag_visual_impaired", "flag_text_descriptions",
+        "flag_original", "flag_commentary",
+    )
+    for s, o in zip(src_rows, out_rows):
+        if any(s[k] != o[k] for k in strict_keys):
+            return False, src_rows, out_rows
+        if s["language_ietf"] is not None and s["language_ietf"] != o["language_ietf"]:
+            return False, src_rows, out_rows
+    return True, src_rows, out_rows
 
 
 def attachment_summary(identify):
@@ -484,8 +504,8 @@ def process_file(file_path, grain_args, src_id=None):
         if src_dur > 0 and abs(src_dur - out_dur) > 0.5:
             raise RuntimeError(f"duration mismatch (input {src_dur:.3f}s, output {out_dur:.3f}s)")
 
-        src_tracks, out_tracks = track_summary(src_id), track_summary(out_id)
-        if src_tracks != out_tracks:
+        ok, src_tracks, out_tracks = tracks_match(src_id, out_id)
+        if not ok:
             describe_mismatch("Track list", src_tracks, out_tracks)
             raise RuntimeError("track list differs from input")
 
