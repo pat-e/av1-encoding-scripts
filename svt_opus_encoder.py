@@ -32,6 +32,7 @@
 # Non-font attachments are always kept.
 
 import argparse
+import codecs
 import hashlib
 import json
 import math
@@ -43,6 +44,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections import Counter as _Counter_cropdetect
 from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor_cropdetect
 from datetime import datetime
@@ -167,6 +169,128 @@ class Tee:
 
     def isatty(self):
         return any(getattr(f, "isatty", lambda: False)() for f in self.files)
+
+    @property
+    def tty(self):
+        for f in self.files:
+            if getattr(f, "isatty", lambda: False)():
+                return f
+        return None
+
+
+def tty_stream():
+    out = sys.stdout
+    if isinstance(out, Tee):
+        return out.tty
+    return out if getattr(out, "isatty", lambda: False)() else None
+
+
+def _format_duration(seconds):
+    secs = max(0, int(round(seconds)))
+    hours, rem = divmod(secs, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+_HMS_RE = re.compile(r"^\s*(-?\d+):(\d{2}):(\d{2}(?:\.\d+)?)\s*$")
+_FFMPEG_TIME_RE = re.compile(r"time=(-?\d+):(\d{2}):(\d{2}(?:\.\d+)?)")
+_FFMPEG_SPEED_RE = re.compile(r"speed=\s*([0-9]+(?:\.[0-9]+)?)x")
+
+
+def _parse_hms_seconds(raw):
+    if not raw:
+        return None
+    m = _HMS_RE.match(str(raw))
+    if not m:
+        return None
+    val = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    return val if math.isfinite(val) and val > 0 else None
+
+
+class _AudioProgress:
+    """Single-line live TTY progress bar parsed from ffmpeg -stats stderr chunks."""
+
+    def __init__(self, label, duration_sec=None):
+        self.label = label
+        self.duration_sec = duration_sec if (duration_sec and duration_sec > 0) else None
+        self.tty = tty_stream()
+        self.start = time.monotonic()
+        self.last_draw = 0.0
+        self.last_len = 0
+        self._buf = ""
+
+    def feed(self, text_chunk):
+        if not self.tty or not text_chunk:
+            return
+        self._buf += text_chunk
+        if "\r" not in self._buf and "\n" not in self._buf:
+            return
+        parts = re.split(r"[\r\n]+", self._buf)
+        self._buf = parts[-1]
+        for line in parts[:-1]:
+            self._handle_line(line)
+
+    def _handle_line(self, line):
+        m_time = _FFMPEG_TIME_RE.search(line)
+        if not m_time:
+            return
+        cur_sec = (
+            int(m_time.group(1)) * 3600
+            + int(m_time.group(2)) * 60
+            + float(m_time.group(3))
+        )
+        if cur_sec < 0:
+            return
+        now = time.monotonic()
+        if now - self.last_draw < 0.20:
+            return
+        m_speed = _FFMPEG_SPEED_RE.search(line)
+        speed = float(m_speed.group(1)) if m_speed else None
+        if speed is None or speed <= 0:
+            elapsed = now - self.start
+            speed = (cur_sec / elapsed) if elapsed >= 0.25 else None
+        speed_str = f"{speed:.1f}x" if (speed and speed > 0) else "--x"
+        if self.duration_sec:
+            pct = min(100.0, 100.0 * cur_sec / self.duration_sec)
+            if speed and speed > 0 and cur_sec < self.duration_sec:
+                eta = _format_duration((self.duration_sec - cur_sec) / speed)
+            elif cur_sec >= self.duration_sec:
+                eta = "00:00"
+            else:
+                eta = "--:--"
+            bar_w = 20
+            filled = int(round(bar_w * pct / 100.0))
+            bar = "#" * filled + "-" * (bar_w - filled)
+            msg = (
+                f"        {self.label}: [{bar}] {pct:5.1f}% "
+                f"({_format_duration(cur_sec)} / {_format_duration(self.duration_sec)}, "
+                f"{speed_str}, ETA {eta})"
+            )
+        else:
+            msg = f"        {self.label}: {_format_duration(cur_sec)} ({speed_str})"
+        cols = shutil.get_terminal_size(fallback=(80, 24)).columns
+        if cols > 10 and len(msg) >= cols:
+            msg = msg[: cols - 1]
+        pad = max(0, self.last_len - len(msg))
+        try:
+            self.tty.write(f"\r{msg}{' ' * pad}")
+            self.tty.flush()
+        except Exception:
+            pass
+        self.last_len = len(msg)
+        self.last_draw = now
+
+    def clear(self):
+        if not self.tty or not self.last_len:
+            return
+        try:
+            self.tty.write(f"\r{' ' * self.last_len}\r")
+            self.tty.flush()
+        except Exception:
+            pass
+        self.last_len = 0
 
 
 def fonttools_available():
@@ -1156,6 +1280,37 @@ def extract_stream_bitrate_label(stream, mkv_props):
     return "Unknown"
 
 
+def extract_track_duration_sec(stream, mkv_props, mkv_info):
+    """Best-effort audio track duration in seconds from ffprobe + mkvmerge -J."""
+    raw_dur = stream.get("duration")
+    if raw_dur not in (None, "", "N/A"):
+        try:
+            val = float(raw_dur)
+            if math.isfinite(val) and val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    tags = stream.get("tags") or {}
+    for k, v in tags.items():
+        ku = k.upper()
+        if ku == "DURATION" or ku.startswith("DURATION-"):
+            val = _parse_hms_seconds(v)
+            if val:
+                return val
+    val = _parse_hms_seconds(mkv_props.get("tag_duration"))
+    if val:
+        return val
+    container_ns = (mkv_info.get("container") or {}).get("properties", {}).get("duration")
+    if container_ns is not None:
+        try:
+            val = int(container_ns) / 1_000_000_000.0
+            if math.isfinite(val) and val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def extract_track_delay_ms(mkv_props):
     """Extract exact track start timestamp offset in milliseconds from mkvmerge -J."""
     min_ts = mkv_props.get("minimum_timestamp")
@@ -1197,7 +1352,7 @@ def resolve_file_no_downmix(file_path, global_no_downmix):
     return False, "no (default)"
 
 
-def _measure_loudnorm(source_file, stream_index, downmix_filter, norm_i, norm_tp, is_mono):
+def _measure_loudnorm(source_file, stream_index, downmix_filter, norm_i, norm_tp, is_mono, duration_sec=None):
     """Pass 1: measure integrated loudness, true peak, LRA, and threshold directly from MKV."""
     dual_mono_opt = ":dual_mono=true" if is_mono else ""
     ln_measure = f"loudnorm=I={norm_i}:LRA={LOUDNESS_LRA}:tp={norm_tp}{dual_mono_opt}:print_format=json"
@@ -1207,24 +1362,59 @@ def _measure_loudnorm(source_file, stream_index, downmix_filter, norm_i, norm_tp
     mono_note = ", dual_mono=true" if is_mono else ""
     print(f"      - [Norm] Targets: I={norm_i} LUFS, TP={norm_tp} dBTP, LRA={LOUDNESS_LRA} LU{mono_note}")
 
-    result = subprocess.run(
+    progress = _AudioProgress("Pass 1", duration_sec=duration_sec)
+    stats_args = ["-stats", "-stats_period", "0.25"] if progress.tty else ["-nostats"]
+    ff_proc = subprocess.Popen(
         [
-            "ffmpeg", "-hide_banner", "-v", "info", "-nostats",
+            "ffmpeg", "-hide_banner", "-v", "info", *stats_args,
             "-drc_scale", "0",
             "-i", str(source_file),
             "-map", f"0:{stream_index}",
             "-af", af_chain,
             "-f", "null", "-",
         ],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        bufsize=0,
     )
-    if result.returncode != 0:
-        for line in _clean_console_lines(result.stderr)[-20:]:
+    stderr_chunks = []
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    try:
+        assert ff_proc.stderr is not None
+        while True:
+            chunk = ff_proc.stderr.read(1024)
+            if not chunk:
+                break
+            stderr_chunks.append(chunk)
+            progress.feed(decoder.decode(chunk, final=False))
+        progress.feed(decoder.decode(b"", final=True))
+        ff_rc = ff_proc.wait()
+    except BaseException:
+        if ff_proc.poll() is None:
+            try:
+                ff_proc.terminate()
+            except OSError:
+                pass
+            try:
+                ff_proc.wait(timeout=3)
+            except Exception:
+                try:
+                    ff_proc.kill()
+                    ff_proc.wait()
+                except OSError:
+                    pass
+        raise
+    finally:
+        progress.clear()
+
+    stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    if ff_rc != 0:
+        for line in _clean_console_lines(stderr_text)[-20:]:
             print(f"      - [ffmpeg] {line}", file=sys.stderr)
-        raise RuntimeError(f"ffmpeg Pass 1 failed with exit code {result.returncode}.")
+        raise RuntimeError(f"ffmpeg Pass 1 failed with exit code {ff_rc}.")
 
     try:
-        stats = _parse_loudnorm_json(result.stderr)
+        stats = _parse_loudnorm_json(stderr_text)
     except Exception as exc:
         print(
             f"      - [Norm] WARNING: Could not parse loudnorm JSON ({exc}). Encoding without gain adjustment.",
@@ -1268,25 +1458,30 @@ def _measure_loudnorm(source_file, stream_index, downmix_filter, norm_i, norm_tp
     }
 
 
-def _pipe_ffmpeg_to_opusenc(ffmpeg_cmd, opusenc_cmd, expect_loudnorm_summary):
+def _pipe_ffmpeg_to_opusenc(ffmpeg_cmd, opusenc_cmd, expect_loudnorm_summary, duration_sec=None):
     """Stream lossless FLAC from ffmpeg stdout directly into opusenc stdin.
 
     Drains ffmpeg stderr in a background thread to guarantee no pipe-buffer deadlock
-    even on multi-hour tracks, and logs loudnorm/opusenc summaries to stdout/log.
+    even on multi-hour tracks, renders live TTY progress, and logs summaries cleanly.
     """
+    progress = _AudioProgress("Opus", duration_sec=duration_sec)
     ff_proc = subprocess.Popen(
         ffmpeg_cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        bufsize=0,
     )
     ff_stderr_chunks = []
 
     def _drain_ff_stderr():
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         while True:
-            chunk = ff_proc.stderr.read(8192)
+            chunk = ff_proc.stderr.read(1024)
             if not chunk:
                 break
             ff_stderr_chunks.append(chunk)
+            progress.feed(decoder.decode(chunk, final=False))
+        progress.feed(decoder.decode(b"", final=True))
 
     stderr_thread = threading.Thread(target=_drain_ff_stderr, daemon=True)
     stderr_thread.start()
@@ -1324,6 +1519,8 @@ def _pipe_ffmpeg_to_opusenc(ffmpeg_cmd, opusenc_cmd, expect_loudnorm_summary):
                         pass
         stderr_thread.join(timeout=2)
         raise
+    finally:
+        progress.clear()
 
     ff_stderr_text = b"".join(ff_stderr_chunks).decode("utf-8", errors="replace")
     op_output_text = (op_stdout_bytes + op_stderr_bytes).decode("utf-8", errors="replace")
@@ -1368,6 +1565,7 @@ def convert_audio_track(
     norm_tp,
     no_norm,
     has_soxr,
+    duration_sec=None,
 ):
     """Optionally downmix & normalize an audio stream and pipe straight to Opus."""
     final_opus = Path(audio_temp_dir) / f"track_{stream_index}_final.opus"
@@ -1398,6 +1596,7 @@ def convert_audio_track(
             norm_i=norm_i,
             norm_tp=norm_tp,
             is_mono=is_mono,
+            duration_sec=duration_sec,
         )
 
     # Pass 2 (or single-pass when --no-norm): filtergraph -> 48 kHz FLAC pipe -> opusenc
@@ -1428,10 +1627,11 @@ def convert_audio_track(
     print(f"    - Streaming directly to Opus ({bitrate_kbps}k VBR, {final_channels}ch)...")
     print(f"      - Source: {bitrate_info} ({source_sample_rate} Hz) -> Destination: Opus {bitrate_kbps}k ({final_channels}ch)")
 
+    stats_args = ["-stats", "-stats_period", "0.25"] if tty_stream() else ["-nostats"]
     ffmpeg_cmd = [
         "ffmpeg", "-hide_banner",
         "-v", "info" if norm_stats is not None else "warning",
-        "-nostats",
+        *stats_args,
         "-drc_scale", "0",
         "-i", str(source_file),
         "-map", f"0:{stream_index}",
@@ -1460,6 +1660,7 @@ def convert_audio_track(
         ffmpeg_cmd=ffmpeg_cmd,
         opusenc_cmd=opusenc_cmd,
         expect_loudnorm_summary=(norm_stats is not None),
+        duration_sec=duration_sec,
     )
 
     if source_sample_rate != 48000:
@@ -1512,6 +1713,7 @@ def process_audio_tracks(source_file, audio_temp_dir, downmix_mode, norm_i, norm
         title = str(props.get("track_name") or "")
         delay = extract_track_delay_ms(props)
         bitrate = extract_stream_bitrate_label(stream, props)
+        duration_sec = extract_track_duration_sec(stream, props, mkv)
 
         layout_str = f"{channels}ch ({channel_layout})" if channel_layout else f"{channels}ch"
         track_info = (
@@ -1552,6 +1754,7 @@ def process_audio_tracks(source_file, audio_temp_dir, downmix_mode, norm_i, norm
                 norm_tp=norm_tp,
                 no_norm=no_norm,
                 has_soxr=has_soxr,
+                duration_sec=duration_sec,
             )
             plan.append({
                 "kind": "encode",
