@@ -1702,12 +1702,22 @@ def decide_mode_from_stats(stats, fps_val, scan_type):
                 stats,
             )
         if raw_c >= 0.08 or unmat_c >= 0.20:
+            if not scan_is_prog:
+                return (
+                    "qtgmc",
+                    "true interlaced (NTSC)",
+                    (
+                        f"fields do not pair cleanly (raw={raw_c*100:.1f}%, unmatched={unmat_c*100:.1f}%, "
+                        f"alt={alt*100:.1f}%, phase5={phase5*100:.0f}%) -> QTGMC deinterlace"
+                    ),
+                    stats,
+                )
             return (
-                "qtgmc",
-                "true interlaced (NTSC)",
+                "skip",
+                "already progressive (30p)",
                 (
-                    f"fields do not pair cleanly (raw={raw_c*100:.1f}%, unmatched={unmat_c*100:.1f}%, "
-                    f"alt={alt*100:.1f}%, phase5={phase5*100:.0f}%) -> QTGMC deinterlace"
+                    f"ScanType=Progressive and no 3:2 telecine cadence "
+                    f"(alt={alt*100:.1f}%, phase5={phase5*100:.0f}%); skipping deinterlace"
                 ),
                 stats,
             )
@@ -1738,10 +1748,17 @@ def decide_mode_from_stats(stats, fps_val, scan_type):
                 stats,
             )
         if raw_c >= 0.08 or unmat_c >= 0.20:
+            if not scan_is_prog:
+                return (
+                    "qtgmc",
+                    "true interlaced (PAL)",
+                    f"fields do not pair cleanly (raw={raw_c*100:.1f}%, unmatched={unmat_c*100:.1f}%) -> QTGMC to 50p",
+                    stats,
+                )
             return (
-                "qtgmc",
-                "true interlaced (PAL)",
-                f"fields do not pair cleanly (raw={raw_c*100:.1f}%, unmatched={unmat_c*100:.1f}%) -> QTGMC to 50p",
+                "skip",
+                "already progressive (25p)",
+                f"ScanType=Progressive and no 2:2 field shift (alt={alt*100:.1f}%); skipping deinterlace",
                 stats,
             )
         if not scan_is_prog:
@@ -1758,12 +1775,12 @@ def decide_mode_from_stats(stats, fps_val, scan_type):
             stats,
         )
 
-    # 4. Any other frame rate (e.g. 23.976p, 50p, 59.94p, unusual interlaced)
-    if scan_is_prog and raw_c < 0.08:
+    # 4. Any other frame rate (e.g. 23.976p, 24p, 50p, 59.94p, unusual interlaced)
+    if scan_is_prog:
         return (
             "skip",
             "already progressive",
-            f"ScanType=Progressive ({fps_val or 0:.3f} fps, raw combing={raw_c*100:.1f}%)",
+            f"ScanType=Progressive ({fps_val or 0:.3f} fps); skipping deinterlace",
             stats,
         )
     return (
@@ -2397,7 +2414,8 @@ def probe_single_file(file_path, field_order_opt, source_pref):
                 file_path, tmp_dir / "bscache", tmp_dir / "probe.ffindex", source_pref, loaded,
             )
             tff, fo_src = detect_field_order(field_order_opt, track, probed, side, vs_clip=vs_clip)
-            mode, kind, reason, stats = probe_cadence_vivtc(vs_clip, tff, fps_val, scan, rff_ratio)
+            clip_fps = (vs_clip.fps_num / vs_clip.fps_den) if vs_clip.fps_den else fps_val
+            mode, kind, reason, stats = probe_cadence_vivtc(vs_clip, tff, clip_fps, scan, rff_ratio)
             print(f"  Source:      {src_used} ({vs_clip.num_frames} frames @ {vs_clip.fps_num}/{vs_clip.fps_den})")
         else:
             tff, fo_src = detect_field_order(field_order_opt, track, probed, side, vs_clip=None)
