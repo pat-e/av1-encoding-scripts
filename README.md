@@ -10,8 +10,9 @@ Batch-encode `.mkv` files to **AV1** video and **Opus** audio. Drop your MKVs in
 | [`svt_opus_encoder.py`](svt_opus_encoder.py) | [SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential/) via av1an | Auto SDR/HDR & 1080p/4K, CRF 30, tune SSIM. |
 | [`aom_opus_encoder.py`](aom_opus_encoder.py) | [aom-psy101](https://gitlab.com/damian101/aom-psy101) via av1an | Auto SDR/HDR & 1080p/4K, two-pass cq-level 25. |
 | [`cropdetect/cropdetect.py`](cropdetect/cropdetect.py) | ffmpeg cropdetect | Safe crop detection for mixed aspect ratios ([docs](cropdetect/)). |
-| [`tools/deinterlace.py`](tools/deinterlace.py) | QTGMC / VIVTC (16-bit) | Auto IVTC (23.976p) & 16-bit QTGMC deinterlacing before encoding ([docs](docs/readme_deinterlace.md)). |
-| [`tools/mdegrain.py`](tools/mdegrain.py) | MDegrain2 (mvtools) | 16-bit denoise before encoding ([docs](tools/)). |
+| [`tools/deint_degrain.py`](tools/deint_degrain.py) | QTGMC / VIVTC + MDegrain2 | Single-pass 16-bit auto IVTC / QTGMC + MDegrain2 before encoding ([docs](docs/readme_deint_degrain.md)). |
+| [`tools/deinterlace.py`](tools/deinterlace.py) | QTGMC / VIVTC (16-bit) | Standalone auto IVTC (`23.976p`) & 16-bit QTGMC deinterlacing ([docs](docs/readme_deinterlace.md)). |
+| [`tools/mdegrain.py`](tools/mdegrain.py) | MDegrain2 (mvtools) | Standalone 16-bit denoise before encoding ([docs](tools/)). |
 | [`tools/av1grain.py`](tools/av1grain.py) | [grav1synth](https://github.com/rust-av/grav1synth) | Add film grain to finished AV1 MKVs without re-encoding ([docs](tools/)). |
 | [`tools/nodownmix-apply.py`](tools/nodownmix-apply.py) | Python stdlib | Batch-add or remove `.nodownmix` filename tags ([docs](tools/)). |
 
@@ -44,7 +45,8 @@ xav_automation.py
 - **[Encoding guide](docs/GUIDE.md)** — how each script works and why (HandBrake vs remux, VFR, downmix, folders)
 - **[Parameters](docs/parameters.md)** — encoder flag tables, loudnorm/downmix specs, CFR probe, and av1an/xav commands
 - **[Benchmarks](docs/benchmark.md)** — measured 7950X3D worker, `--lp`, `-b`, RAM, and preset 0/1/2 comparisons
-- **[Deinterlace guide](docs/readme_deinterlace.md)** — Arch Linux setup (including GCC 16+ `eedi3m`), auto IVTC vs 16-bit QTGMC, flags, and presets
+- **[Deint + Degrain guide](docs/readme_deint_degrain.md)** — unified single-pass 16-bit auto IVTC / QTGMC + MDegrain2 setup, flags, and presets
+- **[Deinterlace guide](docs/readme_deinterlace.md)** — standalone `deinterlace.py` Arch Linux setup (including GCC 16+ `eedi3m`), auto IVTC vs 16-bit QTGMC, flags, and presets
 - **[Tools](tools/)** & **[Cropdetect](cropdetect/)** — standalone helper scripts
 
 MIT — see [`LICENSE.md`](LICENSE.md).

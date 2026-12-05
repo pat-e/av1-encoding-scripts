@@ -1,15 +1,39 @@
 # Tools
 
-Four standalone helpers. `deinterlace.py`, `mdegrain.py`, and `av1grain.py` use the same folder workflow as the encoders: `cd` into a directory of `.mkv` files and run the script (one file at a time; results land in `completed/`, untouched inputs in `original/`, failures in `failed/`, and one log per file in `conv_logs/`). `nodownmix-apply.py` renames `.mkv` files in place with no external dependencies.
+Five standalone helpers. `deint_degrain.py`, `deinterlace.py`, `mdegrain.py`, and `av1grain.py` use the same folder workflow as the encoders: `cd` into a directory of `.mkv` files and run the script (one file at a time; results land in `completed/`, untouched inputs in `original/`, failures in `failed/`, and one log per file in `conv_logs/`). `nodownmix-apply.py` renames `.mkv` files in place with no external dependencies.
 
 | Script | When to run it |
 | :--- | :--- |
-| [`deinterlace.py`](deinterlace.py) | **Before** `mdegrain.py` / `xav_automation.py` on interlaced or telecined sources (DVDs, HDTV/Blu-ray 480i/576i/1080i). Auto-detects 3:2 telecine (lossless IVTC) vs true interlacing (16-bit QTGMC). Full guide: [`docs/readme_deinterlace.md`](../docs/readme_deinterlace.md). |
+| [`deint_degrain.py`](deint_degrain.py) | **Before** `xav_automation.py` when you want **both** automatic deinterlacing / IVTC and MDegrain2 denoising in **one single 16-bit pass** (no intermediate encode or double dither; also handles already-progressive and VFR sources). Full guide: [`docs/readme_deint_degrain.md`](../docs/readme_deint_degrain.md). |
+| [`deinterlace.py`](deinterlace.py) | **Before** `mdegrain.py` / `xav_automation.py` when you only want standalone deinterlacing / IVTC on interlaced or telecined sources (DVDs, HDTV/Blu-ray 480i/576i/1080i). Auto-detects 3:2 telecine (lossless IVTC) vs true interlacing (16-bit QTGMC). Full guide: [`docs/readme_deinterlace.md`](../docs/readme_deinterlace.md). |
 | [`nodownmix-apply.py`](nodownmix-apply.py) | **Before** encoding to tag files with `.nodownmix.mkv` (per-file `--no-downmix`), or **after** with `--remove` to strip the tag. |
-| [`mdegrain.py`](mdegrain.py) | **Before** [`xav_automation.py`](../xav_automation.py). Denoise, and make the file something xav can take. |
+| [`mdegrain.py`](mdegrain.py) | **Before** [`xav_automation.py`](../xav_automation.py) on already-progressive sources (standalone 16-bit MDegrain2 + VFR→CFR). |
 | [`av1grain.py`](av1grain.py) | **After** an AV1 encode. Add film grain to finished AV1 MKVs (`--preset Modern35-3` by default, or `--iso` / `--preset`). The video frames are not re-encoded. |
 
-All four start with `#!/usr/bin/env python3`. Copy them (or a symlink) onto your `PATH`, the same way as [`cropdetect.py`](../cropdetect/cropdetect.py). `--help` prints the full text and exits. `deinterlace.py`, `mdegrain.py`, and `av1grain.py` also support `--check` to report missing tools without touching any MKV.
+All five start with `#!/usr/bin/env python3`. Copy them (or a symlink) onto your `PATH`, the same way as [`cropdetect.py`](../cropdetect/cropdetect.py). `--help` prints the full text and exits. `deint_degrain.py`, `deinterlace.py`, `mdegrain.py`, and `av1grain.py` also support `--check` to report missing tools without touching any MKV.
+
+## `deint_degrain.py`
+
+Unified 16-bit VapourSynth prep for every MKV in the current folder: automatic deinterlacing / IVTC (Stage 1) followed directly by resolution-adaptive MDegrain2 denoising (Stage 2) inside **one single 16-bit VapourSynth graph**, outputting progressive CFR `yuv420p10le` ready for `xav_automation.py`. See [`docs/readme_deint_degrain.md`](../docs/readme_deint_degrain.md) for the full Arch Linux installation guide, pipeline details, and complete flag reference.
+
+- **Always runs in the optimal order:** deinterlace / IVTC first (on untouched raw fields in native chroma subsampling), then 16-bit MDegrain2 on clean progressive frames — eliminating the intermediate 10-bit dither, extra H.264/H.265 encode, and extra remux of running `deinterlace.py` + `mdegrain.py` separately.
+- **Handles every source in `--mode auto` (default):** NTSC 3:2 telecine (`ivtc` → `23.976p`), PAL 2:2 phase-shifted / progressive-in-interlaced (`fieldmatch` → `25p`/`30p`), true interlaced (`qtgmc` `very-slow` → `59.94p`/`50p` or `--single-rate`), and already-progressive sources (skips Stage 1, runs `mdegrain.py`'s packet-CFR / `HandBrakeCLI` VFR guard if needed, then MDegrain2).
+- **Same Arch plugins as `deinterlace.py`** (`bestsource`/`ffms2`, `mvtools`, `zsmooth`, `znedi3`, `eedi3m`, `vivtc`, optional `misc`, plus optional `HandBrakeCLI` for progressive VFR→CFR).
+
+### Usage
+
+```bash
+deint_degrain.py --check
+deint_degrain.py --probe                       # Show planned Stage 1 + Stage 2 for all MKVs
+deint_degrain.py --probe "episode.mkv"         # Inspect one file without encoding
+deint_degrain.py                               # Auto IVTC/QTGMC (very-slow) + MDegrain2 (thsad 250)
+deint_degrain.py --low                         # Auto IVTC/QTGMC + lighter MDegrain2 (thsad 150)
+deint_degrain.py --high                        # Auto IVTC/QTGMC + stronger MDegrain2 (thsad 350)
+deint_degrain.py --mode ivtc --thsad 200       # Force 23.976p IVTC + custom MDegrain2
+deint_degrain.py --mode qtgmc --preset placebo --low
+deint_degrain.py --no-deinterlace --low        # Progressive-only MDegrain2
+deint_degrain.py --no-degrain                  # Deinterlace/IVTC only
+```
 
 ## `deinterlace.py`
 
@@ -230,9 +254,13 @@ nodownmix-apply.py --tag custom ...      # Use a custom tag instead of "nodownmi
 ## Suggested order
 
 ```text
+# Combined single-pass prep (recommended when you want both deinterlace/IVTC and denoise):
+any source  →  deint_degrain.py  →  [nodownmix-apply.py]  →  xav_automation.py  →  completed/  →  av1grain.py
+
+# Or as separate standalone steps:
 interlaced/telecined source  →  deinterlace.py  →  [mdegrain.py]  →  [nodownmix-apply.py]  →  xav_automation.py  →  completed/  →  av1grain.py
 ```
 
-Always run `deinterlace.py` **before** `mdegrain.py` (never denoise interlaced fields as progressive frames). Run `nodownmix-apply.py` on any surround files you want kept surround before starting an encoder queue (and optionally `nodownmix-apply.py --remove` afterwards once you no longer need the visual marker in `completed/`). Skip `mdegrain.py` when the source is already clean. Skip `av1grain.py` when you want the encode left grain-free. Do not point `av1grain.py` at a `deinterlace.py` or `mdegrain.py` result: that file is still H.264 or H.265.
+Always deinterlace / IVTC **before** denoising (never denoise interlaced fields as progressive frames). `deint_degrain.py` runs both in one 16-bit graph without an extra intermediate encode; use `deinterlace.py` or `mdegrain.py` individually if you only need one stage. Run `nodownmix-apply.py` on any surround files you want kept surround before starting an encoder queue (and optionally `nodownmix-apply.py --remove` afterwards once you no longer need the visual marker in `completed/`). Skip `mdegrain.py` (or pass `--no-degrain`) when the source is already clean. Skip `av1grain.py` when you want the encode left grain-free. Do not point `av1grain.py` at a `deint_degrain.py`, `deinterlace.py`, or `mdegrain.py` result: that file is still H.264 or H.265.
 
 [`legacy/`](legacy/) holds older versions of `mdegrain.py` and `av1grain.py`, kept only as a backup/reference.

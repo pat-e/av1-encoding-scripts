@@ -165,4 +165,4 @@ deinterlace.py --bff
 interlaced/telecined source  →  deinterlace.py  →  [mdegrain.py]  →  [nodownmix-apply.py]  →  xav_automation.py  →  [av1grain.py]
 ```
 
-Always run `deinterlace.py` **before** `mdegrain.py` — never run a progressive temporal denoiser on interlaced or telecined fields.
+Always run `deinterlace.py` **before** `mdegrain.py` — never run a progressive temporal denoiser on interlaced or telecined fields. If you want both deinterlacing/IVTC and MDegrain2 in **one single 16-bit pass** (avoiding an extra intermediate encode and dither), use [`tools/deint_degrain.py`](../tools/deint_degrain.py) ([guide](readme_deint_degrain.md)) instead.

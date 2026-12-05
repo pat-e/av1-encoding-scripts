@@ -12,8 +12,9 @@ For a quick summary, see the [main README](../README.md).
 | [`svt_opus_encoder.py`](../svt_opus_encoder.py) | [SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential/) via av1an | Auto SDR/HDR and 1080p/4K. Default CRF 30, tune SSIM. |
 | [`aom_opus_encoder.py`](../aom_opus_encoder.py) | [aom-psy101](https://gitlab.com/damian101/aom-psy101) via av1an | Same prep path as SVT. Default cq-level 25, two-pass. |
 | [`cropdetect/cropdetect.py`](../cropdetect/cropdetect.py) | ffmpeg cropdetect | Safe crop for mixed AR (flashbacks, IMAX). Own [readme](../cropdetect/). |
-| [`tools/deinterlace.py`](../tools/deinterlace.py) | QTGMC / VIVTC (16-bit) | Auto IVTC (`23.976p`) and 16-bit QTGMC (`very-slow` default) before `mdegrain.py` / `xav_automation.py`. Dedicated [guide](readme_deinterlace.md). |
-| [`tools/mdegrain.py`](../tools/mdegrain.py) | MDegrain2 (mvtools) | Denoise before the xav queue. Default thsad 250, `--low` 150, `--high` 350. VFR and 4K/HDR. Own [readme](../tools/). |
+| [`tools/deint_degrain.py`](../tools/deint_degrain.py) | QTGMC / VIVTC + MDegrain2 | Single-pass 16-bit auto IVTC / QTGMC + MDegrain2 (no intermediate dither/encode). Dedicated [guide](readme_deint_degrain.md). |
+| [`tools/deinterlace.py`](../tools/deinterlace.py) | QTGMC / VIVTC (16-bit) | Standalone auto IVTC (`23.976p`) and 16-bit QTGMC (`very-slow` default) before `mdegrain.py` / `xav_automation.py`. Dedicated [guide](readme_deinterlace.md). |
+| [`tools/mdegrain.py`](../tools/mdegrain.py) | MDegrain2 (mvtools) | Standalone denoise before the xav queue. Default thsad 250, `--low` 150, `--high` 350. VFR and 4K/HDR. Own [readme](../tools/). |
 | [`tools/av1grain.py`](../tools/av1grain.py) | [grav1synth](https://github.com/rust-av/grav1synth) | Film grain on finished AV1 MKVs, no re-encode. Own [readme](../tools/). |
 | [`tools/nodownmix-apply.py`](../tools/nodownmix-apply.py) | Python stdlib | Batch-add or `--remove` `.nodownmix` tags before `.mkv` for per-file `--no-downmix` (supports `-n` dry-run, `-r` recursive). Own [readme](../tools/). |
 
@@ -39,6 +40,7 @@ xav_automation.py
 
 [`tools/`](../tools/) has its own programs:
 
+- `deint_degrain.py` and `deinterlace.py` need VapourSynth with `bestsource` (or `ffms2`), `mvtools`, `zsmooth`, `znedi3`, `eedi3m`, and `vivtc` (plus optional `misc`). `deint_degrain.py` runs deinterlace/IVTC and MDegrain2 in a single 16-bit graph (see [readme_deint_degrain.md](readme_deint_degrain.md) and [readme_deinterlace.md](readme_deinterlace.md)).
 - `mdegrain.py` needs VapourSynth with `ffms2`, `mvtools`, and `zsmooth`. No flag uses thsad 250. `--low` is 150, `--high` is 350, and `--thsad N` sets the strength. Combining those flags prints a warning and exits without encoding.
 - `av1grain.py` needs [grav1synth](https://github.com/rust-av/grav1synth).
 - `nodownmix-apply.py` uses only Python's standard library to batch-tag or untag `.mkv` files with `.nodownmix` before encoding (or `--remove` afterwards).

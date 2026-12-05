@@ -6,6 +6,7 @@
 | [GUIDE.md](GUIDE.md) | How the encoders run, and why (HandBrake vs remux, audio, subtitle fonts, folders) |
 | [parameters.md](parameters.md) | Encoder flags, loudnorm, CFR probe, av1an/xav command lines |
 | [benchmark.md](benchmark.md) | Measured 7950X3D benchmarks for workers, `--lp`, `-b`, RAM, and presets 0–2 |
+| [readme_deint_degrain.md](readme_deint_degrain.md) | `tools/deint_degrain.py` reference guide (single-pass 16-bit auto IVTC / QTGMC + MDegrain2, Arch Linux install, flags) |
 | [readme_deinterlace.md](readme_deinterlace.md) | `tools/deinterlace.py` reference guide (Arch Linux / GCC 16+ install, auto IVTC vs 16-bit QTGMC, flags, presets) |
 
 Crop detection lives in [`../cropdetect/`](../cropdetect/). Deinterlace/IVTC, denoise, film grain, and `.nodownmix` filename tagging live in [`../tools/`](../tools/). `mdegrain.py` defaults to thsad 250. `--low` is 150, `--high` is 350, and `--thsad N` sets the strength.
