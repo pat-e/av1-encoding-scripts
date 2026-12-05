@@ -1414,14 +1414,20 @@ def probe_cadence_vivtc(clip, tff, fps_val, scan_type, rff_ratio):
     active = 0
     raw_combed = 0
     matched_combed = 0
-    alt_clean = 0
+    alt_matches = 0
+    mic_reduced = 0
+    unmatched_combed = 0
     matched_diffs_by_win = []
+    win_phase5_scores = []
 
     offset = 0
     for s, e in windows:
         wlen = e - s
         w_mat_diffs = []
         w_active = []
+        # Track non-'c' matches by phase (j % 5) inside each window to detect 3:2 cadence lock.
+        phase_non_c = [0, 0, 0, 0, 0]
+        phase_counts = [0, 0, 0, 0, 0]
         for j in range(wlen):
             idx = offset + j
             mf = matched.get_frame(idx)
@@ -1431,6 +1437,11 @@ def probe_cadence_vivtc(clip, tff, fps_val, scan_type, rff_ratio):
             mics = props.get("VFMMics")
             c_mic = int(mics[1]) if mics is not None and len(mics) >= 2 else 0
             match_code = int(props.get("VFMMatch", 1))
+            chosen_mic = (
+                int(mics[match_code])
+                if mics is not None and 0 <= match_code < len(mics)
+                else c_mic
+            )
             combed_after = int(props.get("_Combed", 0))
 
             w_mat_diffs.append(md)
@@ -1438,35 +1449,61 @@ def probe_cadence_vivtc(clip, tff, fps_val, scan_type, rff_ratio):
             w_active.append(is_motion)
             if is_motion:
                 active += 1
+                phase = j % 5
+                phase_counts[phase] += 1
+                if match_code != 1:
+                    phase_non_c[phase] += 1
                 if c_mic >= 80:
                     raw_combed += 1
                 if combed_after:
                     matched_combed += 1
-                elif match_code != 1 and c_mic >= 40:
-                    alt_clean += 1
+                # Count real field-match improvements even on frames with high baseline
+                # texture/dot-crawl mic (e.g. striped shirts or composite NTSC DVD edges).
+                if match_code != 1 and chosen_mic < c_mic:
+                    alt_matches += 1
+                if c_mic >= 80 and chosen_mic <= c_mic * 0.75:
+                    mic_reduced += 1
+                # True interlaced motion: frame is combed AND VFM could not significantly
+                # reduce combing compared to the untouched 'c' match.
+                if combed_after and chosen_mic >= 80 and chosen_mic >= c_mic * 0.80:
+                    unmatched_combed += 1
         matched_diffs_by_win.append((w_mat_diffs, w_active))
+        if sum(phase_counts) >= 20:
+            rates = sorted(
+                (phase_non_c[k] / phase_counts[k]) if phase_counts[k] else 0.0
+                for k in range(5)
+            )
+            # In 3:2 pulldown (ppccc / pcccc), 1-2 phases hold almost all non-c matches
+            # while the other 3 phases stay near 0. In true 60i, all 5 phases look equal.
+            top_phases = max(rates[4], 0.5 * (rates[3] + rates[4]))
+            bot_phases = sum(rates[:3]) / 3.0
+            win_phase5_scores.append(max(0.0, top_phases - bot_phases))
         offset += wlen
 
-    # Check 5-frame duplicate cycle in active windows (signature of 3:2 pulldown -> 4 unique + 1 dup).
+    # Check 5-frame duplicate cycle in active windows. Comparing grp[0] vs grp[4]
+    # handles both 24fps film (1 dup + 4 moving) and 12fps/8fps animation on 2s/3s
+    # (2-4 dups + 1-3 moving), while rejecting continuous 59.94i/29.97p motion.
     dup_cycles = 0
     total_cycles = 0
     for w_diffs, w_act in matched_diffs_by_win:
         for start in range(1, len(w_diffs) - 4, 5):
-            if sum(w_act[start:start + 5]) < 3:
+            if sum(w_act[start:start + 5]) < 2:
                 continue
             grp = sorted(w_diffs[start:start + 5])
-            med_hi = grp[2]  # median of the 5 diffs (non-dup motion level)
-            if med_hi < 0.004:
+            max_d = grp[4]
+            if max_d < 0.004:
                 continue
             total_cycles += 1
-            # In 3:2 pulldown, 1 of 5 frames is a duplicate (very small diff relative to motion)
-            if grp[0] <= med_hi * 0.40:
+            if grp[0] <= max_d * 0.35:
                 dup_cycles += 1
 
     raw_comb_rate = (raw_combed / active) if active else 0.0
     mat_comb_rate = (matched_combed / active) if active else 0.0
-    alt_rate = (alt_clean / active) if active else 0.0
+    unmatched_rate = (unmatched_combed / active) if active else 0.0
+    alt_rate = (alt_matches / active) if active else 0.0
+    mic_red_rate = (mic_reduced / raw_combed) if raw_combed else 0.0
     dup5_rate = (dup_cycles / total_cycles) if total_cycles else 0.0
+    phase5_lock = (sum(win_phase5_scores) / len(win_phase5_scores)) if win_phase5_scores else 0.0
 
     stats = {
         "method": "vivtc.VFM",
@@ -1474,9 +1511,12 @@ def probe_cadence_vivtc(clip, tff, fps_val, scan_type, rff_ratio):
         "active_frames": active,
         "raw_combed_rate": raw_comb_rate,
         "matched_combed_rate": mat_comb_rate,
+        "unmatched_combed_rate": unmatched_rate,
         "alt_match_rate": alt_rate,
+        "mic_reduction_rate": mic_red_rate,
         "cycle5_dup_rate": dup5_rate,
         "cycle5_total": total_cycles,
+        "phase5_lock": phase5_lock,
         "rff_ratio": rff_ratio,
     }
 
@@ -1600,9 +1640,12 @@ def probe_cadence_ffmpeg(file_path, duration_sec, tff, fps_val, scan_type, rff_r
         "active_frames": active_frames,
         "raw_combed_rate": raw_comb_rate,
         "matched_combed_rate": mat_comb_rate,
+        "unmatched_combed_rate": mat_comb_rate,
         "alt_match_rate": alt_rate,
+        "mic_reduction_rate": max(0.0, 1.0 - (mat_comb_rate / raw_comb_rate)) if raw_comb_rate > 0 else 0.0,
         "cycle5_dup_rate": dup5_rate,
         "cycle5_total": active_frames // 5,
+        "phase5_lock": 0.0,
         "rff_ratio": rff_ratio,
     }
     return decide_mode_from_stats(stats, fps_val, scan_type)
@@ -1616,8 +1659,11 @@ def decide_mode_from_stats(stats, fps_val, scan_type):
 
     raw_c = stats["raw_combed_rate"]
     mat_c = stats["matched_combed_rate"]
+    unmat_c = stats.get("unmatched_combed_rate", mat_c)
     alt = stats["alt_match_rate"]
+    mic_red = stats.get("mic_reduction_rate", 0.0)
     dup5 = stats["cycle5_dup_rate"]
+    phase5 = stats.get("phase5_lock", 0.0)
     rff = stats["rff_ratio"]
 
     # 1. Soft or mixed soft/hard telecine (MPEG-2 RFF flags present)
@@ -1632,23 +1678,36 @@ def decide_mode_from_stats(stats, fps_val, scan_type):
 
     # 2. NTSC ~29.97 fps: distinguish 3:2 hard-telecine vs true 59.94i vs progressive
     if is_ntsc_30:
-        if alt >= 0.12 and mat_c < 0.35 and (dup5 >= 0.35 or (raw_c > 0 and mat_c <= raw_c * 0.55)):
+        # Strong 3:2 telecine evidence:
+        #   (a) Unmistakable phase-locked period-5 p/n cadence + 5-frame dup cycles
+        #       (immune to high baseline mic from NTSC dot crawl / fine horizontal textures), OR
+        #   (b) Moderate period-5 cadence with low unmatched combing, OR
+        #   (c) Significant alt-matches that clear/reduce combing with 5-frame dup cycles
+        very_strong_phase5 = phase5 >= 0.40 and alt >= 0.15 and dup5 >= 0.45
+        strong_phase5 = phase5 >= 0.25 and alt >= 0.10 and dup5 >= 0.35 and unmat_c < 0.45
+        strong_match_clear = (
+            alt >= 0.12
+            and unmat_c < 0.35
+            and (dup5 >= 0.35 or mic_red >= 0.45 or (raw_c > 0 and mat_c <= raw_c * 0.55))
+        )
+        if very_strong_phase5 or strong_phase5 or strong_match_clear:
             return (
                 "ivtc",
                 "3:2 hard-telecine",
                 (
-                    f"field-match cleared combing (raw={raw_c*100:.1f}% -> after={mat_c*100:.1f}%, "
-                    f"alt={alt*100:.1f}%, 3:2-cycle={dup5*100:.0f}%) -> lossless IVTC to 23.976p"
+                    f"3:2 cadence detected (raw={raw_c*100:.1f}%, unmatched={unmat_c*100:.1f}%, "
+                    f"alt={alt*100:.1f}%, phase5={phase5*100:.0f}%, 3:2-cycle={dup5*100:.0f}%) "
+                    "-> lossless IVTC to 23.976p"
                 ),
                 stats,
             )
-        if raw_c >= 0.08 or mat_c >= 0.20:
+        if raw_c >= 0.08 or unmat_c >= 0.20:
             return (
                 "qtgmc",
                 "true interlaced (NTSC)",
                 (
-                    f"fields do not pair cleanly (raw={raw_c*100:.1f}%, after-VFM={mat_c*100:.1f}%, "
-                    f"alt={alt*100:.1f}%) -> QTGMC deinterlace"
+                    f"fields do not pair cleanly (raw={raw_c*100:.1f}%, unmatched={unmat_c*100:.1f}%, "
+                    f"alt={alt*100:.1f}%, phase5={phase5*100:.0f}%) -> QTGMC deinterlace"
                 ),
                 stats,
             )
@@ -1668,21 +1727,21 @@ def decide_mode_from_stats(stats, fps_val, scan_type):
 
     # 3. PAL ~25 fps: distinguish 2:2 phase-shifted progressive vs true 50i vs progressive
     if is_pal_25:
-        if alt >= 0.15 and mat_c < 0.25:
+        if alt >= 0.15 and unmat_c < 0.25:
             return (
                 "fieldmatch",
                 "PAL 2:2 field-shifted progressive",
                 (
-                    f"field-match cleared combing (raw={raw_c*100:.1f}% -> after={mat_c*100:.1f}%, "
+                    f"field-match cleared combing (raw={raw_c*100:.1f}% -> unmatched={unmat_c*100:.1f}%, "
                     f"alt={alt*100:.1f}%) -> lossless VFM to 25p"
                 ),
                 stats,
             )
-        if raw_c >= 0.08 or mat_c >= 0.20:
+        if raw_c >= 0.08 or unmat_c >= 0.20:
             return (
                 "qtgmc",
                 "true interlaced (PAL)",
-                f"fields do not pair cleanly (raw={raw_c*100:.1f}%, after-VFM={mat_c*100:.1f}%) -> QTGMC to 50p",
+                f"fields do not pair cleanly (raw={raw_c*100:.1f}%, unmatched={unmat_c*100:.1f}%) -> QTGMC to 50p",
                 stats,
             )
         if not scan_is_prog:
@@ -2333,8 +2392,9 @@ def probe_single_file(file_path, field_order_opt, source_pref):
     print(
         f"  Cadence:     [{stats['method']}] active={stats['active_frames']}, "
         f"raw_combed={stats['raw_combed_rate']*100:.1f}%, "
-        f"after_match={stats['matched_combed_rate']*100:.1f}%, "
+        f"unmatched={stats.get('unmatched_combed_rate', stats['matched_combed_rate'])*100:.1f}%, "
         f"alt_matches={stats['alt_match_rate']*100:.1f}%, "
+        f"phase5={stats.get('phase5_lock', 0.0)*100:.0f}%, "
         f"3:2_cycle={stats['cycle5_dup_rate']*100:.0f}%"
     )
     out_fps = "?"
@@ -2437,8 +2497,9 @@ def process_file(file_path, opts, threads):
             print(
                 f"    - Cadence probe: active={stats['active_frames']}, "
                 f"raw_combed={stats['raw_combed_rate']*100:.1f}%, "
-                f"after_VFM={stats['matched_combed_rate']*100:.1f}%, "
+                f"unmatched={stats.get('unmatched_combed_rate', stats['matched_combed_rate'])*100:.1f}%, "
                 f"alt_matches={stats['alt_match_rate']*100:.1f}%, "
+                f"phase5={stats.get('phase5_lock', 0.0)*100:.0f}%, "
                 f"3:2_cycle={stats['cycle5_dup_rate']*100:.0f}%"
             )
             print(f"    - Auto decision: {chosen_mode} ({kind}) — {reason}")
@@ -2673,8 +2734,14 @@ def check_environment(mode, preset, source_pref, report_only=False):
             state = "opt"
         print(f"  {state:7} {ns:9} ({pkg}) — {desc}")
 
-    misc_state = "OK" if (loaded is not None and "misc" in loaded) else "opt"
-    print(f"  {misc_state:7} {'misc':9} (vapoursynth-plugin-misc-git) — optional scenechange in QTGMC TR0")
+    misc_present = loaded is not None and "misc" in loaded
+    misc_state = "OK" if misc_present else "opt"
+    misc_note = (
+        "scenechange in QTGMC TR0"
+        if misc_present
+        else "optional, NOT installed (improves QTGMC TR0 at scene cuts)"
+    )
+    print(f"  {misc_state:7} {'misc':9} (vapoursynth-plugin-misc-git) — {misc_note}")
 
     path_state = "OK" if PLUGIN_PATH_FILE.is_file() else "MISSING"
     print(f"  {path_state:7} {PLUGIN_PATH_FILE}")
@@ -2831,7 +2898,7 @@ Folders (created in the current folder, matching mdegrain.py / xav_automation.py
 Arch Linux packages (via paru):
   paru -S vapoursynth-plugin-bestsource vapoursynth-plugin-mvtools \\
           vapoursynth-plugin-zsmooth-bin vapoursynth-plugin-znedi3-git \\
-          vapoursynth-plugin-vivtc-git
+          vapoursynth-plugin-vivtc-git vapoursynth-plugin-misc-git
   paru -G vapoursynth-plugin-eedi3m-git && cd vapoursynth-plugin-eedi3m-git \\
           && makepkg -si --cleanbuild 'CXXFLAGS+= -include cfloat'""",
         epilog="""\

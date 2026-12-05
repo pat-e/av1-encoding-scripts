@@ -50,13 +50,14 @@ Python package `vapoursynth`, plus plugins (no `havsfunc` / `vs-jetpack` / `vsak
 | `znedi3` | `vapoursynth-plugin-znedi3-git` | AUR | NNEDI3 spatial interpolation (pulls `nnedi3_weights_bin`) |
 | `eedi3m` | `vapoursynth-plugin-eedi3m-git` | AUR | EEDI3+NNEDI3 for `very-slow` / `placebo` presets |
 | `vivtc` | `vapoursynth-plugin-vivtc-git` | AUR | `VFM` + `VDecimate` lossless IVTC & auto cadence detection |
+| `misc` | `vapoursynth-plugin-misc-git` | AUR | Optional (recommended): scene-change detection in QTGMC `TR0` |
 
 Install on bare Arch Linux:
 
 ```bash
 paru -S vapoursynth-plugin-bestsource vapoursynth-plugin-mvtools \
         vapoursynth-plugin-zsmooth-bin vapoursynth-plugin-znedi3-git \
-        vapoursynth-plugin-vivtc-git
+        vapoursynth-plugin-vivtc-git vapoursynth-plugin-misc-git
 
 # GCC 16+ requires -include cfloat for eedi3m (upstream missing <cfloat> for FLT_MAX):
 paru -G vapoursynth-plugin-eedi3m-git

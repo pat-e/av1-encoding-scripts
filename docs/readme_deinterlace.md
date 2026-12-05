@@ -61,13 +61,14 @@ sudo pacman -S ffmpeg mkvtoolnix-cli mediainfo vapoursynth
 | `znedi3` | `vapoursynth-plugin-znedi3-git` | AUR | NNEDI3 spatial interpolation (pulls `vapoursynth-plugin-nnedi3_weights_bin`) |
 | `eedi3m` | `vapoursynth-plugin-eedi3m-git` | AUR | EEDI3+NNEDI3 interpolation for `very-slow` and `placebo` presets |
 | `vivtc` | `vapoursynth-plugin-vivtc-git` | AUR | `VFM` + `VDecimate` lossless IVTC and `--mode auto` cadence probing |
+| `misc` | `vapoursynth-plugin-misc-git` | AUR | Optional (recommended): scene-change detection in QTGMC `TR0` (`TemporalSoften`) |
 
-Install the first five packages directly with `paru`:
+Install these six packages directly with `paru`:
 
 ```bash
 paru -S vapoursynth-plugin-bestsource vapoursynth-plugin-mvtools \
         vapoursynth-plugin-zsmooth-bin vapoursynth-plugin-znedi3-git \
-        vapoursynth-plugin-vivtc-git
+        vapoursynth-plugin-vivtc-git vapoursynth-plugin-misc-git
 ```
 
 Then build and install `vapoursynth-plugin-eedi3m-git` with `-include cfloat` (required on **GCC 16+**, where upstream `EEDI3` fails with `'FLT_MAX' was not declared in this scope`):
@@ -100,7 +101,7 @@ Log out and back in (or run `source /etc/profile.d/vapoursynth-plugins.sh` in yo
 deinterlace.py --check
 ```
 
-You should see `OK` for `ffmpeg`, `ffprobe`, `mkvmerge`, `mediainfo`, `vapoursynth`, `bs`, `mv`, `zsmooth`, `znedi3`, `eedi3m`, `vivtc`, `/etc/profile.d/vapoursynth-plugins.sh`, `VAPOURSYNTH_EXTRA_PLUGIN_PATH`, and `libx264 yuv420p10le`.
+You should see `OK` for `ffmpeg`, `ffprobe`, `mkvmerge`, `mediainfo`, `vapoursynth`, `bs`, `mv`, `zsmooth`, `znedi3`, `eedi3m`, `vivtc`, `misc`, `/etc/profile.d/vapoursynth-plugins.sh`, `VAPOURSYNTH_EXTRA_PLUGIN_PATH`, and `libx264 yuv420p10le`.
 
 ---
 
