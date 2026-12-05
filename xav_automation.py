@@ -72,6 +72,10 @@ XAV_ENCODER = "svt-av1"
 # Extra pre-decoded chunks (-b) buffered ahead of workers (capped at -w by default).
 XAV_BUFF_1080 = 4
 XAV_BUFF_4K = 3
+# Graceful shutdown timeouts (seconds) when stopping xav on Ctrl+C in inline PTY mode.
+# Gives SVT-AV1 workers and decoders time to flush resume state before escalating.
+XAV_SIGINT_GRACE = 30.0
+XAV_SIGTERM_GRACE = 5.0
 # Leave the last N logical CPUs for the OS / desktop / ssh. xav is pinned to
 # 0..(cpu_count - N - 1) via taskset. On a 32-thread CPU that is 0-29.
 XAV_RESERVED_THREADS = 2
@@ -603,6 +607,57 @@ class _XavInlineProgress:
         self.last_msg = ""
 
 
+def _signal_process_group(proc, sig):
+    """Send sig to proc's process group, falling back to proc directly if needed."""
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
+
+
+def _wait_and_drain_pty(proc, master_fd, timeout_sec):
+    """Wait up to timeout_sec for proc to exit while continuously draining master_fd.
+
+    Draining prevents a shutting-down child from deadlocking on a full PTY buffer.
+    Returns True if proc has exited, False if timeout_sec elapsed while still running.
+    """
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    fd_open = True
+    while True:
+        if proc.poll() is not None:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return proc.poll() is not None
+        wait_slice = min(0.2, remaining)
+        if fd_open:
+            try:
+                r, _, _ = select.select([master_fd], [], [], wait_slice)
+            except (OSError, ValueError):
+                fd_open = False
+                continue
+            if r:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    fd_open = False
+                    continue
+                if not chunk:
+                    fd_open = False
+                    continue
+        else:
+            try:
+                proc.wait(timeout=wait_slice)
+                return True
+            except subprocess.TimeoutExpired:
+                pass
+
+
 def run_xav_inline(args, workers=1):
     """Run xav inside a PTY so it renders cleanly while keeping terminal scrollback intact."""
     import fcntl
@@ -665,21 +720,45 @@ def run_xav_inline(args, workers=1):
         progress.feed(decoder.decode(b"", final=True), final=True)
     except KeyboardInterrupt:
         progress.clear()
+        print(
+            f"    - Ctrl+C received; waiting up to {XAV_SIGINT_GRACE:g}s for xav to shut down cleanly...",
+            flush=True,
+        )
+        _signal_process_group(proc, signal.SIGINT)
+        exited = False
         try:
-            os.killpg(proc.pid, signal.SIGINT)
-        except OSError:
+            exited = _wait_and_drain_pty(proc, master_fd, XAV_SIGINT_GRACE)
+        except KeyboardInterrupt:
+            print("    - Second Ctrl+C received; escalating to SIGTERM...", flush=True)
+            exited = proc.poll() is not None
+        else:
+            if not exited:
+                print(
+                    f"    - xav did not stop after {XAV_SIGINT_GRACE:g}s, sending SIGTERM...",
+                    flush=True,
+                )
+
+        if not exited:
+            _signal_process_group(proc, signal.SIGTERM)
             try:
-                proc.terminate()
-            except OSError:
-                pass
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            proc.wait()
+                exited = _wait_and_drain_pty(proc, master_fd, XAV_SIGTERM_GRACE)
+            except KeyboardInterrupt:
+                print("    - Ctrl+C received during SIGTERM wait; sending SIGKILL...", flush=True)
+                exited = proc.poll() is not None
+            else:
+                if not exited:
+                    print(
+                        f"    - xav did not stop after SIGTERM ({XAV_SIGTERM_GRACE:g}s), sending SIGKILL...",
+                        flush=True,
+                    )
+
+        if not exited:
+            _signal_process_group(proc, signal.SIGKILL)
+            while proc.poll() is None:
+                try:
+                    _wait_and_drain_pty(proc, master_fd, 0.5)
+                except KeyboardInterrupt:
+                    pass
         raise
     finally:
         progress.clear()
