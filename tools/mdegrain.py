@@ -1580,12 +1580,31 @@ def track_summary(identify):
         if track["type"] == "video":
             continue
         props = track.get("properties", {})
-        rows.append((
-            track["type"], track["codec"],
-            props.get("language_ietf") or props.get("language"),
-            props.get("track_name"), props.get("default_track"), props.get("forced_track"),
-        ))
+        rows.append({
+            "type": track["type"],
+            "codec": track["codec"],
+            "language": props.get("language"),
+            "language_ietf": props.get("language_ietf"),
+            "track_name": props.get("track_name"),
+            "default_track": bool(props.get("default_track", False)),
+            "forced_track": bool(props.get("forced_track", False)),
+        })
     return rows
+
+
+def tracks_match(src_id, out_id):
+    """Compare non-video tracks, allowing mkvmerge to add BCP-47 language_ietf on legacy MKVs."""
+    src_rows = track_summary(src_id)
+    out_rows = track_summary(out_id)
+    if len(src_rows) != len(out_rows):
+        return False, f"track count {len(src_rows)} != {len(out_rows)}"
+    for idx, (s, o) in enumerate(zip(src_rows, out_rows)):
+        for key in ("type", "codec", "language", "track_name", "default_track", "forced_track"):
+            if s[key] != o[key]:
+                return False, f"track {idx} {key}: {s[key]!r} != {o[key]!r}"
+        if s["language_ietf"] is not None and s["language_ietf"] != o["language_ietf"]:
+            return False, f"track {idx} language_ietf: {s['language_ietf']!r} != {o['language_ietf']!r}"
+    return True, "ok"
 
 
 def container_duration(identify):
@@ -1671,8 +1690,9 @@ def process_file(file_path, thsad, threads):
         print(f"    - Duration: source {src_dur:.3f} s, output {out_dur:.3f} s")
         if abs(src_dur - out_dur) > max(frame_dur * 3, 0.15):
             raise RuntimeError("duration mismatch")
-        if track_summary(src_id) != track_summary(out_id):
-            raise RuntimeError("non-video track list differs from source")
+        t_ok, t_why = tracks_match(src_id, out_id)
+        if not t_ok:
+            raise RuntimeError(f"non-video track list differs from source ({t_why})")
         if bool(src_id.get("chapters")) != bool(out_id.get("chapters")):
             raise RuntimeError("chapters differ from source")
         out_fmt = ffprobe_pix_fmt(muxed)
