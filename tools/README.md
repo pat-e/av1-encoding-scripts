@@ -1,14 +1,82 @@
 # Tools
 
-Three standalone helpers. `mdegrain.py` and `av1grain.py` use the same folder workflow as the encoders: `cd` into a directory of `.mkv` files and run the script (one file at a time; results land in `completed/`, untouched inputs in `original/`, failures in `failed/`, and one log per file in `conv_logs/`). `nodownmix-apply.py` renames `.mkv` files in place with no external dependencies.
+Four standalone helpers. `deinterlace.py`, `mdegrain.py`, and `av1grain.py` use the same folder workflow as the encoders: `cd` into a directory of `.mkv` files and run the script (one file at a time; results land in `completed/`, untouched inputs in `original/`, failures in `failed/`, and one log per file in `conv_logs/`). `nodownmix-apply.py` renames `.mkv` files in place with no external dependencies.
 
 | Script | When to run it |
 | :--- | :--- |
+| [`deinterlace.py`](deinterlace.py) | **Before** `mdegrain.py` / `xav_automation.py` on interlaced or telecined sources (DVDs, HDTV/Blu-ray 480i/576i/1080i). Auto-detects 3:2 telecine (lossless IVTC) vs true interlacing (16-bit QTGMC). Full guide: [`readme_deinterlace.md`](readme_deinterlace.md). |
 | [`nodownmix-apply.py`](nodownmix-apply.py) | **Before** encoding to tag files with `.nodownmix.mkv` (per-file `--no-downmix`), or **after** with `--remove` to strip the tag. |
 | [`mdegrain.py`](mdegrain.py) | **Before** [`xav_automation.py`](../xav_automation.py). Denoise, and make the file something xav can take. |
 | [`av1grain.py`](av1grain.py) | **After** an AV1 encode. Add film grain to finished AV1 MKVs (`--preset Modern35-3` by default, or `--iso` / `--preset`). The video frames are not re-encoded. |
 
-All three start with `#!/usr/bin/env python3`. Copy them (or a symlink) onto your `PATH`, the same way as [`cropdetect.py`](../cropdetect/cropdetect.py). `--help` prints the full text and exits. `mdegrain.py` and `av1grain.py` also support `--check` to report missing tools without touching any MKV.
+All four start with `#!/usr/bin/env python3`. Copy them (or a symlink) onto your `PATH`, the same way as [`cropdetect.py`](../cropdetect/cropdetect.py). `--help` prints the full text and exits. `deinterlace.py`, `mdegrain.py`, and `av1grain.py` also support `--check` to report missing tools without touching any MKV.
+
+## `deinterlace.py`
+
+Highest-quality deinterlacing and inverse telecine (IVTC) for every MKV in the current folder, outputting progressive CFR `yuv420p10le` ready for `mdegrain.py` or `xav_automation.py`. See [`readme_deinterlace.md`](readme_deinterlace.md) for the full Arch Linux installation guide (including the GCC 16+ `eedi3m` build fix), pipeline details, and complete flag reference.
+
+For each `*.mkv`:
+
+1. Inspect scan type, field order (TFF/BFF), MPEG-2 RFF soft-telecine flags, and multi-window field cadence (or follow an explicit `--mode`). Already-progressive files in `--mode auto` are moved to `skipped/` untouched.
+2. Decode raw untouched fields via `bestsource` (`rff=True`, preferred for frame-accurate MPEG-2/DVD/interlaced streams; `ffms2` fallback) and promote bit depth to 16-bit while keeping native chroma subsampling so interlaced chroma fields are never blended before deinterlacing.
+3. Run the selected 16-bit VapourSynth pipeline:
+   - **`ivtc`** (auto-picked for NTSC 3:2 soft/hard/mixed telecine): Lossless 16-bit field matching (`vivtc.VFM`) recovers original untouched progressive scanlines on clean frames, with a lazy 16-bit same-rate QTGMC fallback evaluated *only* on frames `VFM` still flags `_Combed == 1` (orphan fields, cadence breaks, 60i fades), followed by `vivtc.VDecimate` → true `23.976` (`24000/1001`) CFR progressive.
+   - **`fieldmatch`** (auto-picked for PAL 2:2 phase-shifted progressive): Lossless `vivtc.VFM` + lazy 16-bit QTGMC fallback with no decimation (`25p`).
+   - **`qtgmc`** (auto-picked for truly interlaced 480i/576i/1080i): Self-contained 16-bit QTGMC (`--preset very-slow` default: `EEDI3+NNEDI3`, 2-pass refined `SourceMatch=3`, `Lossless=2` scanline preservation, `TR2=2`, temporal-spatial clamped resharpening at `Sharpness=0.2`). Outputs double-rate progressive (`59.94p` / `50p`) by default, or single-rate (`29.97p` / `25p`) with `--single-rate`.
+4. Convert the now-progressive 16-bit clip to `yuv420p10le` (error-diffusion dither) and encode visually transparent CFR intermediates matching `mdegrain.py` (`libx264` 10-bit CRF 0 `veryfast` for ≤1080p SDR, `libx265` 10-bit CRF 0 `superfast` for >1080p or HDR) with exact SAR/DAR (`setsar` + `--display-dimensions`) and color/HDR10 metadata preserved.
+5. Remux with `mkvmerge` and verify frame count, duration, `ScanType=Progressive`, `yuv420p10le`, packet-CFR, tracks, and chapters.
+
+### Presets (`--preset`)
+
+| Preset | EDI | SourceMatch | Lossless | TR2 | Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `very-slow` *(default)* | `EEDI3+NNEDI3` (`nns=64, qual=2`) | 3 (2-pass) | 2 | 2 | Best overall quality (especially diagonal lines & animation). |
+| `placebo` | `EEDI3(hp)+NNEDI3` (`nns=128, qual=2`) | 3 (2-pass) | 2 | 3 | Maximum quality, slowest. |
+| `slower` | `NNEDI3` (`nns=64, qual=2`) | 3 (2-pass) | 2 | 2 | Faster; does not require `eedi3m`. |
+| `slow` | `NNEDI3` (`nns=64, qual=1`) | 1 | 0 | 1 | Good quality, faster. |
+| `medium` | `NNEDI3` (`nns=32, qual=1`) | 0 | 0 | 1 | Fast baseline. |
+
+### Prerequisites
+
+Required on `PATH`: `ffmpeg`, `ffprobe`, `mkvmerge`, `mediainfo`.
+
+Python package `vapoursynth`, plus plugins (no `havsfunc` / `vs-jetpack` / `vsakarin` dependency chain needed):
+
+| Namespace | Arch / AUR package | Repo | Role |
+| :--- | :--- | :--- | :--- |
+| `bs` | `vapoursynth-plugin-bestsource` | `extra` | Preferred source reader (`rff=True` for MPEG-2/DVD); `ffms2` is fallback |
+| `mv` | `vapoursynth-plugin-mvtools` | `extra` | QTGMC motion estimation & temporal stabilization |
+| `zsmooth` | `vapoursynth-plugin-zsmooth-bin` | AUR | QTGMC shimmer removal & repair (shared with `mdegrain.py`) |
+| `znedi3` | `vapoursynth-plugin-znedi3-git` | AUR | NNEDI3 spatial interpolation (pulls `nnedi3_weights_bin`) |
+| `eedi3m` | `vapoursynth-plugin-eedi3m-git` | AUR | EEDI3+NNEDI3 for `very-slow` / `placebo` presets |
+| `vivtc` | `vapoursynth-plugin-vivtc-git` | AUR | `VFM` + `VDecimate` lossless IVTC & auto cadence detection |
+
+Install on bare Arch Linux:
+
+```bash
+paru -S vapoursynth-plugin-bestsource vapoursynth-plugin-mvtools \
+        vapoursynth-plugin-zsmooth-bin vapoursynth-plugin-znedi3-git \
+        vapoursynth-plugin-vivtc-git
+
+# GCC 16+ requires -include cfloat for eedi3m (upstream missing <cfloat> for FLT_MAX):
+paru -G vapoursynth-plugin-eedi3m-git
+cd vapoursynth-plugin-eedi3m-git && makepkg -si --cleanbuild "CXXFLAGS+= -include cfloat"
+```
+
+Ensure `/etc/profile.d/vapoursynth-plugins.sh` exports `VAPOURSYNTH_EXTRA_PLUGIN_PATH=/usr/lib/vapoursynth` (the same setup line used for `mdegrain.py`; `--check` verifies this).
+
+### Usage
+
+```bash
+deinterlace.py --check
+deinterlace.py --probe                         # Analyze all MKVs in folder without encoding
+deinterlace.py --probe "episode.mkv"           # Analyze one file and show recommended mode
+deinterlace.py                                 # Auto-detect IVTC vs QTGMC (preset: very-slow)
+deinterlace.py --mode ivtc                     # Force 29.97i -> 23.976p lossless IVTC
+deinterlace.py --mode qtgmc --preset placebo   # Force maximum-quality 59.94p / 50p QTGMC
+deinterlace.py --mode qtgmc --single-rate      # Force 29.97p / 25p QTGMC
+deinterlace.py --tff / --bff                   # Override field order
+```
 
 ## `mdegrain.py`
 
@@ -161,9 +229,9 @@ nodownmix-apply.py --tag custom ...      # Use a custom tag instead of "nodownmi
 ## Suggested order
 
 ```text
-noisy source  →  mdegrain.py  →  completed/  →  [nodownmix-apply.py]  →  xav_automation.py  →  completed/  →  av1grain.py
+interlaced/telecined source  →  deinterlace.py  →  [mdegrain.py]  →  [nodownmix-apply.py]  →  xav_automation.py  →  completed/  →  av1grain.py
 ```
 
-Run `nodownmix-apply.py` on any surround files you want kept surround before starting an encoder queue (and optionally `nodownmix-apply.py --remove` afterwards once you no longer need the visual marker in `completed/`). Skip `mdegrain.py` when the source is already clean. Skip `av1grain.py` when you want the encode left grain-free. Do not point `av1grain.py` at an `mdegrain.py` result: that file is still H.264 or H.265.
+Always run `deinterlace.py` **before** `mdegrain.py` (never denoise interlaced fields as progressive frames). Run `nodownmix-apply.py` on any surround files you want kept surround before starting an encoder queue (and optionally `nodownmix-apply.py --remove` afterwards once you no longer need the visual marker in `completed/`). Skip `mdegrain.py` when the source is already clean. Skip `av1grain.py` when you want the encode left grain-free. Do not point `av1grain.py` at a `deinterlace.py` or `mdegrain.py` result: that file is still H.264 or H.265.
 
 [`legacy/`](legacy/) holds older versions of `mdegrain.py` and `av1grain.py`, kept only as a backup/reference.
