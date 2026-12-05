@@ -1,6 +1,6 @@
 # `deinterlace.py` — Reference Guide
 
-Standalone highest-quality deinterlacing and inverse telecine (IVTC) tool for batch-processing `.mkv` files before [`mdegrain.py`](mdegrain.py) or [`xav_automation.py`](../xav_automation.py).
+Standalone highest-quality deinterlacing and inverse telecine (IVTC) tool ([`tools/deinterlace.py`](../tools/deinterlace.py)) for batch-processing `.mkv` files before [`mdegrain.py`](../tools/mdegrain.py) or [`xav_automation.py`](../xav_automation.py).
 
 Drop your `.mkv` files into a folder, `cd` into it, and run `deinterlace.py`. It processes one file at a time and organizes outputs into `completed/`, `original/`, `skipped/` (created only when a file is skipped), `failed/`, and `conv_logs/`.
 
@@ -33,7 +33,7 @@ Many DVD and TV sources flagged `Interlaced` by MediaInfo are **not** truly inte
 
 4. **Progressive `yuv420p10le` encode, remux, and verification:**
    - Only *after* the video is progressive, converts to `yuv420p10le` using error-diffusion dithering (`Spline36` if subsampling changed, lossless bit-depth dither if already 4:2:0).
-   - Encodes visually transparent CFR intermediates matching [`mdegrain.py`](mdegrain.py):
+   - Encodes visually transparent CFR intermediates matching [`mdegrain.py`](../tools/mdegrain.py):
      - ≤1080p SDR → `libx264` 10-bit CRF 0 `veryfast` `yuv420p10le` (falls back to `libx265` if `libx264` lacks 10-bit).
      - >1080p or HDR → `libx265` 10-bit CRF 0 `superfast` `yuv420p10le`.
    - Preserves anamorphic `SAR`/`DAR` in both bitstream VUI (`-vf setsar=...`) and Matroska container (`--display-dimensions`), plus full color / chroma siting / HDR10 static metadata, audio, subtitles, chapters, and attachments via `mkvmerge`.

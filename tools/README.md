@@ -4,7 +4,7 @@ Four standalone helpers. `deinterlace.py`, `mdegrain.py`, and `av1grain.py` use 
 
 | Script | When to run it |
 | :--- | :--- |
-| [`deinterlace.py`](deinterlace.py) | **Before** `mdegrain.py` / `xav_automation.py` on interlaced or telecined sources (DVDs, HDTV/Blu-ray 480i/576i/1080i). Auto-detects 3:2 telecine (lossless IVTC) vs true interlacing (16-bit QTGMC). Full guide: [`readme_deinterlace.md`](readme_deinterlace.md). |
+| [`deinterlace.py`](deinterlace.py) | **Before** `mdegrain.py` / `xav_automation.py` on interlaced or telecined sources (DVDs, HDTV/Blu-ray 480i/576i/1080i). Auto-detects 3:2 telecine (lossless IVTC) vs true interlacing (16-bit QTGMC). Full guide: [`docs/readme_deinterlace.md`](../docs/readme_deinterlace.md). |
 | [`nodownmix-apply.py`](nodownmix-apply.py) | **Before** encoding to tag files with `.nodownmix.mkv` (per-file `--no-downmix`), or **after** with `--remove` to strip the tag. |
 | [`mdegrain.py`](mdegrain.py) | **Before** [`xav_automation.py`](../xav_automation.py). Denoise, and make the file something xav can take. |
 | [`av1grain.py`](av1grain.py) | **After** an AV1 encode. Add film grain to finished AV1 MKVs (`--preset Modern35-3` by default, or `--iso` / `--preset`). The video frames are not re-encoded. |
@@ -13,7 +13,7 @@ All four start with `#!/usr/bin/env python3`. Copy them (or a symlink) onto your
 
 ## `deinterlace.py`
 
-Highest-quality deinterlacing and inverse telecine (IVTC) for every MKV in the current folder, outputting progressive CFR `yuv420p10le` ready for `mdegrain.py` or `xav_automation.py`. See [`readme_deinterlace.md`](readme_deinterlace.md) for the full Arch Linux installation guide (including the GCC 16+ `eedi3m` build fix), pipeline details, and complete flag reference.
+Highest-quality deinterlacing and inverse telecine (IVTC) for every MKV in the current folder, outputting progressive CFR `yuv420p10le` ready for `mdegrain.py` or `xav_automation.py`. See [`docs/readme_deinterlace.md`](../docs/readme_deinterlace.md) for the full Arch Linux installation guide (including the GCC 16+ `eedi3m` build fix), pipeline details, and complete flag reference.
 
 For each `*.mkv`:
 
