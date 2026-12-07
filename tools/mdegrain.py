@@ -1623,7 +1623,7 @@ def process_file(file_path, thsad, threads):
     temps = [tmp_video, ffindex, muxed, cfr_file]
     denoise_path = file_path
     try:
-        print(f"Analyzing file: {file_path.resolve()}")
+        print(f"Analyzing file: {os.path.relpath(file_path)}")
         for dest in dests:
             if dest.exists() or dest.is_symlink():
                 raise FileExistsError(f"destination already exists: {dest}")
@@ -1860,7 +1860,7 @@ def main(thsad, reserved_threads):
             try:
                 print(f"STARTING LOG FOR: {file_path.name}")
                 print(f"Processing started at: {started}")
-                print("-" * width)
+                print("----")
                 process_file(file_path, thsad, threads)
             except KeyboardInterrupt:
                 print("\nInterrupted. Source left in place, temp files removed.")

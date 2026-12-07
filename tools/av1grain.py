@@ -453,7 +453,7 @@ def process_file(file_path, grain_args, src_id=None):
     completed_dest = DIR_COMPLETED / file_path.name
     original_dest = DIR_ORIGINAL / file_path.name
     try:
-        print(f"Analyzing file: {file_path.resolve()}")
+        print(f"Analyzing file: {os.path.relpath(file_path)}")
         for dest in (completed_dest, original_dest):
             if dest.exists() or dest.is_symlink():
                 raise FileExistsError(f"destination already exists: {dest}")
@@ -651,6 +651,7 @@ def main(grain_args):
             try:
                 print(f"STARTING LOG FOR: {file_path.name}")
                 print(f"Processing started at: {started}")
+                print("----")
                 process_file(file_path, grain_args, src_id=src_id)
             except KeyboardInterrupt:
                 print("\nInterrupted. File left in place, temp files removed.")

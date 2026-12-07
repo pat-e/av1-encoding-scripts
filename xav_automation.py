@@ -3466,9 +3466,9 @@ def main(
                     f"True-peak ceiling: {effective_norm_tp} dBTP  |  LRA: {LOUDNESS_LRA} LU"
                 )
             print(f"Audio resampler: {'soxr (high-precision)' if has_soxr else 'swr (default)'}")
-            print("-" * shutil.get_terminal_size(fallback=(80, 24)).columns)
+            print("----")
 
-            print(f"Analyzing file: {file_path.resolve()}")
+            print(f"Analyzing file: {os.path.relpath(file_path)}")
             media_info = mediainfo_json(file_path)
             track = video_track(media_info)
             audio_meta, sub_meta = collect_track_meta(file_path)

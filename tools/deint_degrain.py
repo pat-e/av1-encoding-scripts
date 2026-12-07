@@ -2373,7 +2373,7 @@ def process_file(file_path, opts, thsad, threads):
     temp_dirs = [bs_cache_dir, bs_cache_cfr_dir]
 
     try:
-        print(f"Analyzing file: {file_path.resolve()}")
+        print(f"Analyzing file: {os.path.relpath(file_path)}")
         for dest in dests:
             if dest.exists() or dest.is_symlink():
                 raise FileExistsError(f"destination already exists: {dest}")
@@ -2815,7 +2815,7 @@ def main(opts, thsad):
             try:
                 print(f"STARTING LOG FOR: {file_path.name}")
                 print(f"Processing started at: {started}")
-                print("-" * width)
+                print("----")
                 outcome = process_file(file_path, opts, thsad, threads)
             except KeyboardInterrupt:
                 print("\nInterrupted. Source left in place, temp files removed.")
