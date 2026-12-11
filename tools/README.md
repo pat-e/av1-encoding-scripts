@@ -169,7 +169,7 @@ Add AV1 film grain synthesis to every MKV in the current folder with [grav1synth
 
 To avoid libavformat/grav1synth dropping attachments, turning cover art into a second video track, or stripping IETF language tags, the script extracts the AV1 video track into a video-only intermediate with `mkvmerge`, runs `grav1synth apply` on that intermediate, and remuxes the grained video back with all original audio, subtitles, attachments, chapters, tags, and video metadata via `mkvmerge`. It then verifies that the frame count, duration, track list (including IETF tags and flags), attachments, and chapters match the input.
 
-A file that already has grain goes to `failed/` unless you pass `--replace`.
+Existing AV1 grain headers (for example from `SVT-AV1-Essential --film-grain -1`) are replaced automatically (`--replace` is enabled by default, and is a no-op on files without grain headers). Pass `--no-replace` if you want files that already carry grain headers to fail into `failed/` instead of being overwritten.
 
 There is no CPU pin. Applying grain does not re-encode.
 
@@ -220,7 +220,7 @@ av1grain.py
 av1grain.py --iso 400
 av1grain.py --iso 800 --chroma
 av1grain.py --preset 16mm
-av1grain.py --iso 400 --replace
+av1grain.py --iso 400 --no-replace
 ```
 
 ## `nodownmix-apply.py`

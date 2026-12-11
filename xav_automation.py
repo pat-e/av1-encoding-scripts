@@ -11,10 +11,12 @@
 # Otherwise HandBrake: 1080p SDR → x264 / x264_10bit all-intra; 4K/HDR → x265_10bit.
 # Format convert: 12/16-bit → 10-bit; 4:2:2 / 4:4:4 / RGB → yuv420p10le.
 # ffmpeg is only a fallback if HandBrake produces an empty file.
-# 1080p or lower: -p "--preset 1 --tune 2 --crf 30 --lp 2"  -w <allowed//2>  -b 4 (capped at -w)
-# Above 1080p:    -p "--preset 2 --tune 2 --crf 30 --lp 4"  -w <allowed//5>  -b 3 (capped at -w)
+# 1080p or lower: -p "--preset 1 --tune 2 --crf 30 --lp 2 --film-grain -1 --fgs-seed -1"  -w <allowed//2>  -b 4 (capped at -w)
+# Above 1080p:    -p "--preset 2 --tune 2 --crf 30 --lp 4 --film-grain -1 --fgs-seed -1"  -w <allowed//5>  -b 3 (capped at -w)
 # --tune is SVT-AV1-Essential (default 2 = SSIM). --crf 30 always so Essential
-# does not apply --quality medium (CRF 35) above 1080p.
+# does not apply --quality medium (CRF 35) above 1080p. --film-grain -1 enables
+# Essential's automatic non-denoising grain analysis (--film-grain-denoise stays 0)
+# with --fgs-seed -1 (use --grain 0 to disable; requires v4.3.1-Essential-fast / 2a341eb3+).
 # xav is pinned off the last two logical CPUs (32 threads → 0-29) via taskset.
 # Linux-only (Arch Linux / derivatives, or WSL with Arch Linux such as cachyos-wsl).
 # Default workers scale with --lp (allowed//2 for --lp 2 → 15 workers at
@@ -100,6 +102,11 @@ HEIGHT_4K = 1080
 XAV_TUNE = 2
 # Always pass --crf so Essential does not use --quality medium (CRF 35) above 1080p.
 DEFAULT_CRF = 30
+# SVT-AV1-Essential automatic film grain synthesis (-1 = auto, 0 = off, 1-50 = manual).
+# Requires SVT-AV1-Essential v4.3.1-Essential-fast (2a341eb3+) for fixed auto-FGS.
+DEFAULT_GRAIN = -1
+# Pre-tested seed sequence (-1) reduces visible repeating grain patterns when FGS is enabled.
+DEFAULT_FGS_SEED = -1
 TUNE_NAMES = {
     0: "VQ",
     1: "PSNR",
@@ -357,13 +364,135 @@ def _clean_console_lines(raw_text):
     return lines
 
 
-def check_tools(report_only=False):
+def _xav_accepts_svt_param(xav_bin, param_str):
+    """Probe whether xav's SVT-AV1 parameter validator accepts param_str (without encoding)."""
+    probe_path = "/dev/null/xav_capability_probe.mkv"
+    try:
+        res = subprocess.run(
+            [xav_bin, "-e", XAV_ENCODER, "-p", param_str, probe_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+        )
+        out = (res.stdout or "").lower()
+        if (
+            "argument parsing failed" in out
+            or "unknown or wrong parameter" in out
+            or "should be between" in out
+        ):
+            return False
+        # Parameter validation passed and xav moved on to opening the dummy path.
+        return any(
+            marker in out
+            for marker in ("canonicalize", "open failed", "no such file", "not a directory", "fail")
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _probe_xav_grain_capabilities():
+    """Probe xav for SVT-AV1-Essential --film-grain -1 and --fgs-seed -1 support."""
+    caps = {
+        "binary": shutil.which("xav"),
+        "probed": False,
+        "auto_grain": False,
+        "fgs_seed": False,
+        "version_line": None,
+        "unpatched_v431_warning": False,
+    }
+    if not caps["binary"]:
+        return caps
+    caps["probed"] = True
+    caps["auto_grain"] = _xav_accepts_svt_param(caps["binary"], "--film-grain -1")
+    caps["fgs_seed"] = _xav_accepts_svt_param(caps["binary"], "--fgs-seed -1")
+    # Non-blocking heads-up for unpatched SVT-AV1-Essential v4.3.1 (2026-11-22 / 9f7ebdc5f),
+    # which had a B-frame auto-FGS grain-explosion bug fixed in v4.3.1-Essential-fast (2a341eb3+).
+    try:
+        res = subprocess.run(
+            [caps["binary"], "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+        )
+        help_text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", res.stdout or "")
+        m = re.search(r"SVT-AV1:\s*(.+)", help_text)
+        if m:
+            svt_line = m.group(1).strip()
+            caps["version_line"] = svt_line
+            if (
+                "9f7ebdc5f" in svt_line
+                or ("4.3.1-Essential" in svt_line and "2026-11-22" in svt_line)
+            ):
+                caps["unpatched_v431_warning"] = True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return caps
+
+
+def resolve_xav_grain(grain_override=None, xav_caps=None):
+    """Resolve effective (film_grain, use_fgs_seed, warnings) against xav capabilities."""
+    requested = xav_grain(grain_override)
+    warnings = []
+    if requested == 0:
+        return 0, False, warnings
+
+    if xav_caps is None:
+        return requested, True, warnings
+
+    if not xav_caps.get("probed"):
+        if requested == -1:
+            warnings.append(
+                "Could not probe xav capabilities; disabling default --film-grain -1 "
+                "and --fgs-seed -1 for compatibility."
+            )
+            return 0, False, warnings
+        warnings.append(
+            "Could not probe xav capabilities; omitting --fgs-seed -1 for compatibility."
+        )
+        return requested, False, warnings
+
+    effective_grain = requested
+    if effective_grain == -1 and not xav_caps.get("auto_grain"):
+        warnings.append(
+            "xav does not support --film-grain -1 (older xav or non-Essential SVT-AV1 build); "
+            "omitting --film-grain and --fgs-seed for compatibility."
+        )
+        return 0, False, warnings
+
+    use_fgs_seed = bool(xav_caps.get("fgs_seed"))
+    if not use_fgs_seed:
+        warnings.append(
+            "xav does not support --fgs-seed; omitting --fgs-seed -1."
+        )
+
+    if effective_grain == -1 and xav_caps.get("unpatched_v431_warning"):
+        warnings.append(
+            "xav embeds unpatched SVT-AV1-Essential v4.3.1 (9f7ebdc5f / 2026-11-22), "
+            "which had a B-frame auto-FGS grain bug; rebuilding xav with v4.3.1-Essential-fast (2a341eb3+) is recommended."
+        )
+    return effective_grain, use_fgs_seed, warnings
+
+
+def check_tools(report_only=False, xav_caps=None):
     """PATH tools are required. fonttools is optional: missing means skip font cleanup."""
     tools = required_tools()
     missing = [tool for tool in tools if shutil.which(tool) is None]
     has_fonttools = fonttools_available()
     has_soxr = _ffmpeg_has_soxr() if "ffmpeg" not in missing else False
+    if xav_caps is None and "xav" not in missing:
+        xav_caps = _probe_xav_grain_capabilities()
     resampler_note = "soxr (high-precision)" if has_soxr else "swr (default)"
+    if xav_caps and xav_caps.get("probed"):
+        fgs_note = (
+            f"auto-grain={'yes' if xav_caps['auto_grain'] else 'no'}, "
+            f"fgs-seed={'yes' if xav_caps['fgs_seed'] else 'no'}"
+        )
+        if xav_caps.get("version_line"):
+            fgs_note = f"{xav_caps['version_line']} ({fgs_note})"
+    else:
+        fgs_note = "xav not probed"
     if report_only:
         print("Tool check (no encode)")
         for tool in tools:
@@ -378,6 +507,8 @@ def check_tools(report_only=False):
             print("          Without it, font cleanup is skipped and every font stays attached.")
         if "ffmpeg" not in missing:
             print(f"  INFO    ffmpeg audio resampler: {resampler_note}")
+        if "xav" not in missing:
+            print(f"  INFO    xav SVT-AV1: {fgs_note}")
         if missing:
             print(f"Missing required tools: {', '.join(missing)}")
             sys.exit(1)
@@ -385,13 +516,13 @@ def check_tools(report_only=False):
             print("Required tools are present. fonttools is missing, so font cleanup will be skipped.")
             sys.exit(1)
         print("All tools available.")
-        return has_soxr
+        return has_soxr, xav_caps
     if missing:
         for tool in missing:
             print(f"Required tool '{tool}' not found in PATH.")
         sys.exit(1)
-    print(f"All required tools found. Audio resampler: {resampler_note}")
-    return has_soxr
+    print(f"All required tools found. Audio resampler: {resampler_note} | xav SVT-AV1: {fgs_note}")
+    return has_soxr, xav_caps
 
 
 def run_cmd(cmd, capture_output=False, check=True):
@@ -1104,6 +1235,20 @@ def xav_crf(override=None):
     if override is not None:
         return int(override)
     return int(DEFAULT_CRF)
+
+
+def xav_grain(override=None):
+    resolved = int(DEFAULT_GRAIN) if override is None else int(override)
+    return max(-1, min(50, resolved))
+
+
+def xav_grain_label(grain, use_fgs_seed=True):
+    if grain == 0:
+        return "0 (off)"
+    seed_note = f", --fgs-seed {DEFAULT_FGS_SEED}" if use_fgs_seed else ""
+    if grain == -1:
+        return f"-1 (auto{seed_note})"
+    return f"{grain} (--fgs-seed {DEFAULT_FGS_SEED})" if use_fgs_seed else f"{grain}"
 
 
 def detect_vfr(media_info):
@@ -3249,12 +3394,14 @@ def run_xav(
     preset_override=None,
     tune_override=None,
     crf_override=None,
+    grain_override=None,
     workers_override=None,
     reserved_threads=XAV_RESERVED_THREADS,
     use_taskset=True,
     lp_override=None,
     buff_override=None,
     xav_tui=False,
+    xav_caps=None,
 ):
     if file_is_usable(xav_output):
         print(f"    - Reusing existing xav output (resume): {xav_output}")
@@ -3263,6 +3410,7 @@ def run_xav(
     preset = xav_preset(track, preset_override)
     tune = xav_tune(tune_override)
     crf = xav_crf(crf_override)
+    grain, use_fgs_seed, grain_warnings = resolve_xav_grain(grain_override, xav_caps=xav_caps)
     plan = xav_cpu_plan(reserved_threads)
     allowed_cpus = plan["allowed"]
     total_cpus = plan["total"]
@@ -3282,10 +3430,17 @@ def run_xav(
         f"(allowed CPUs: {allowed_cpus}, default is {default_worker_formula})  "
         f"preset: {preset}  crf: {crf}  "
         f"tune: {tune} ({TUNE_NAMES.get(tune, '?')})  "
+        f"film-grain: {xav_grain_label(grain, use_fgs_seed)}  "
         f"-b {buff}  (no -a: audio is this script)"
     )
+    for warn in grain_warnings:
+        print(f"    - WARNING: {warn}")
 
     encoder_params = f"--preset {preset} --tune {tune} --crf {crf} --lp {lp}"
+    if grain != 0:
+        encoder_params += f" --film-grain {grain}"
+        if use_fgs_seed:
+            encoder_params += f" --fgs-seed {DEFAULT_FGS_SEED}"
     xav_args = [
         "xav",
         "-e", XAV_ENCODER,
@@ -3363,6 +3518,7 @@ def main(
     preset=None,
     tune=None,
     crf=None,
+    grain=None,
     norm_i=None,
     norm_tp=None,
     no_norm=False,
@@ -3388,6 +3544,14 @@ def main(
             f"xav CPU plan: {total_cpus} logical CPUs, {pin}"
             + ("" if use_taskset else " (--no-taskset)")
         )
+        xav_caps = _probe_xav_grain_capabilities()
+        p_grain, p_fgs_seed, grain_warnings = resolve_xav_grain(grain, xav_caps=xav_caps)
+        if p_grain == 0:
+            grain_str = ", film-grain off"
+        elif p_fgs_seed:
+            grain_str = f", --film-grain {p_grain}, --fgs-seed {DEFAULT_FGS_SEED}"
+        else:
+            grain_str = f", --film-grain {p_grain}"
         for label, sample_track in (
             (f"<={HEIGHT_4K}p:", {"Height": str(HEIGHT_4K)}),
             (f">{HEIGHT_4K}p: ", {"Height": str(HEIGHT_4K * 2)}),
@@ -3398,11 +3562,16 @@ def main(
             p_buff = xav_buff(sample_track, p_workers, buff)
             print(
                 f"  {label} --preset {p_preset}, --lp {p_lp}, "
-                f"-w {p_workers}, -b {p_buff}"
+                f"-w {p_workers}, -b {p_buff}{grain_str}"
             )
-        check_tools(report_only=True)
+        for warn in grain_warnings:
+            print(f"WARNING: {warn}")
+        check_tools(report_only=True, xav_caps=xav_caps)
         return
-    has_soxr = check_tools()
+    has_soxr, xav_caps = check_tools()
+    _, _, startup_grain_warnings = resolve_xav_grain(grain, xav_caps=xav_caps)
+    for warn in startup_grain_warnings:
+        print(f"WARNING: {warn}")
     effective_norm_tp = DEFAULT_NORM_TP if norm_tp is None else norm_tp
     effective_downmix_mode = downmix_mode or DEFAULT_DOWNMIX_MODE
     current_dir = Path(".")
@@ -3483,12 +3652,14 @@ def main(
                 preset_override=preset,
                 tune_override=tune,
                 crf_override=crf,
+                grain_override=grain,
                 workers_override=workers,
                 reserved_threads=reserved_threads,
                 use_taskset=use_taskset,
                 lp_override=lp,
                 buff_override=buff,
                 xav_tui=xav_tui,
+                xav_caps=xav_caps,
             )
 
             audio_temp_dir = None
@@ -3626,6 +3797,18 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
+        "--grain",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "SVT-AV1-Essential --film-grain level (-1 to 50). "
+            f"Default: {DEFAULT_GRAIN} (automatic non-denoising grain analysis, with --fgs-seed {DEFAULT_FGS_SEED}; "
+            "requires SVT-AV1-Essential v4.3.1-Essential-fast / 2a341eb3+). "
+            "Pass 0 to disable film grain synthesis, or 1-50 for a fixed grain level."
+        ),
+    )
+    parser.add_argument(
         "--norm-i",
         type=float,
         default=None,
@@ -3718,12 +3901,15 @@ if __name__ == "__main__":
         help="Check required tools and fonttools, then exit. Does not encode.",
     )
     args = parser.parse_args()
+    if args.grain is not None and not (-1 <= args.grain <= 50):
+        parser.error("--grain must be between -1 and 50")
     main(
         no_downmix=args.no_downmix,
         downmix_mode=args.downmix or DEFAULT_DOWNMIX_MODE,
         preset=args.preset,
         tune=args.tune,
         crf=args.crf,
+        grain=args.grain,
         norm_i=args.norm_i,
         norm_tp=args.norm_tp,
         no_norm=args.no_norm,

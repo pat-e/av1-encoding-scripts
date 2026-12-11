@@ -481,7 +481,7 @@ def process_file(file_path, grain_args, src_id=None):
                 res = run_grav1synth(vid_tmp, grained_tmp, grain_args)
 
         if "Skipped: grain headers already exist" in res.stdout:
-            raise RuntimeError("file already has grain (use --replace to overwrite it)")
+            raise RuntimeError("file already has grain (--no-replace was set; omit it to overwrite)")
         if res.returncode != 0:
             raise RuntimeError(f"grav1synth exited with code {res.returncode}")
         if not file_is_usable(grained_tmp):
@@ -698,10 +698,13 @@ Folders (created in the current folder, like xav_automation.py):
   completed/   files with grain added
   original/    the untouched input files
   skipped/     non-AV1 inputs (only created when a file is skipped)
-  failed/      inputs that failed (e.g. already has grain, check mismatch)
+  failed/      inputs that failed (e.g. check mismatch, or existing grain with --no-replace)
   conv_logs/   one log per file (simplified entry for skipped files)
 
-Default (no grain option given): --preset Modern35-3 (Modern 35mm, Kodak Vision3 200T).
+Default (no grain option given): --preset Modern35-3 (Modern 35mm, Kodak Vision3 200T),
+with --replace enabled by default so both ungrained AV1 files and files that already carry
+grain headers (e.g. from SVT-AV1-Essential --film-grain -1) are processed seamlessly.
+Pass --no-replace to restore the strict guard that refuses to overwrite existing grain.
 Use either --iso or --preset, not both. (Av1an's --photon-noise N corresponds to
 --iso N*100, luma only unless --chroma is also given.)
 
@@ -739,8 +742,8 @@ examples:
   av1grain.py --preset Classic35-2
       Super 35mm preset with Kodak Vision3 250D
 
-  av1grain.py --iso 400 --replace
-      overwrite grain that is already in the files
+  av1grain.py --iso 400 --no-replace
+      fail on files that already carry AV1 grain headers instead of overwriting them
 
 Av1an --photon-noise N  ->  --iso N*100   (4 -> 400, 8 -> 800, 12 -> 1200, 16 -> 1600)
 
@@ -755,7 +758,17 @@ see also: grav1synth presets""",
     g.add_argument("--preset", metavar="NAME",
                    help=f"built-in film stock preset, e.g. Modern35-3, 16mm, or Classic35-2 (default: {DEFAULT_PRESET})")
     parser.add_argument("--chroma", action="store_true", help="with --iso: add grain to chroma as well")
-    parser.add_argument("--replace", action="store_true", help="overwrite existing grain (otherwise such files go to failed/)")
+    replace_group = parser.add_mutually_exclusive_group()
+    replace_group.add_argument(
+        "--replace",
+        action="store_true",
+        help="overwrite existing grain headers (now enabled by default; kept for compatibility)",
+    )
+    replace_group.add_argument(
+        "--no-replace",
+        action="store_true",
+        help="do not overwrite existing grain headers (files that already have grain go to failed/)",
+    )
     parser.add_argument("--check", action="store_true",
                         help="Check required programs, then exit. Does not apply grain. "
                              f"Prints {GRAV1SYNTH_URL} when grav1synth is missing.")
@@ -772,6 +785,6 @@ see also: grav1synth presets""",
     grain = ["--iso", str(a.iso)] if a.iso is not None else ["--preset", a.preset]
     if a.chroma:
         grain.append("--chroma")
-    if a.replace:
+    if not a.no_replace:
         grain.append("--replace")
     main(grain)

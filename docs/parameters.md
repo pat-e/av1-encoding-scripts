@@ -171,9 +171,11 @@ Parameters initialized for the `svt-av1` encoder (as used in `svt_opus_encoder.p
 | `--keyint` | `0` | `0` | `0` | Keyframe interval OFF (av1an inserts keyframes). |
 | `--lp` | `2` (≤1080p) / `4` (>1080p) | `2` (≤1080p) / `4` (>1080p) | `2` (≤1080p) / `4` (>1080p) | LevelOfParallelism per av1an worker (0–6). Chosen from video height unless `--lp` is set. |
 | `--tune` | `2` | `2` | `2` | SVT-AV1-Essential tune: 0=VQ, 1=PSNR, 2=SSIM, 3=IQ, 4=MS_SSIM. |
+| `--film-grain` | `-1` | `-1` | `-1` | SVT-AV1-Essential automatic non-denoising grain analysis (`--film-grain-denoise` stays `0`). `-1` = auto (default), `0` = off, `1–50` = manual. Requires `v4.3.1-Essential-fast` (`2a341eb3+`). |
+| `--fgs-seed` | `-1` | `-1` | `-1` | Pre-tested film-grain seed sequence to avoid repeating grain patterns. Passed whenever `--grain != 0`. |
 | `--progress` | `2` | `2` | `2` | Detailed progress output. |
 
-*(Note: `--preset`, `--crf`, and `--tune` can be overridden when executing the script. Grain synthesis (`--film-grain`) is omitted by default unless `--grain` is provided. Dolby Vision sources are encoded as HDR10/HLG AV1; Av1an/SVT does not emit a DoVi RPU.)*
+*(Note: `--preset`, `--crf`, `--tune`, and `--grain` can be overridden when executing the script. Pass `--grain 0` to omit both `--film-grain` and `--fgs-seed`. At startup, `svt_opus_encoder.py` probes `SvtAv1EncApp --help` and automatically omits `--film-grain -1` / `--fgs-seed -1` on older or non-Essential binaries so encodes still succeed cleanly. Dolby Vision sources are encoded as HDR10/HLG AV1; Av1an/SVT does not emit a DoVi RPU.)*
 
 ### SVT-AV1 via xav (SVT-AV1-Essential)
 
@@ -185,8 +187,10 @@ Parameters used for the `svt-av1` encoder when invoked via `xav` (as used in `xa
 | `--tune` | `2` | SVT-AV1-Essential tune mode: 0=VQ, 1=PSNR, 2=SSIM, 3=IQ, 4=MS_SSIM. |
 | `--crf` | `30` | Constant Rate Factor. Always passed for every resolution so Essential does not apply `--quality medium` (CRF 35) above 1080p. |
 | `--lp` | `2` (≤1080p) / `4` (>1080p) | LevelOfParallelism per xav worker (0–6). Chosen from video height unless `--lp` is set. |
+| `--film-grain` | `-1` | SVT-AV1-Essential automatic non-denoising grain analysis (`--film-grain-denoise` stays `0`). `-1` = auto (default), `0` = off, `1–50` = manual. Requires `v4.3.1-Essential-fast` (`2a341eb3+`). |
+| `--fgs-seed` | `-1` | Pre-tested film-grain seed sequence to avoid repeating grain patterns. Passed whenever `--grain != 0`. |
 
-*(Note: `--preset`, `--tune`, and `--crf` can be overridden when executing the script. Color primaries/transfer/matrix are not set on the xav command line.)*
+*(Note: `--preset`, `--tune`, `--crf`, and `--grain` can be overridden when executing the script; `--grain 0` omits both `--film-grain` and `--fgs-seed`. At startup, `xav_automation.py` probes `xav`'s parameter validator and automatically omits `--film-grain -1` / `--fgs-seed -1` on older `xav` binaries for compatibility. Color primaries/transfer/matrix are not set on the xav command line.)*
 
 ## Chunking Encoder Initiation Commands
 
@@ -233,7 +237,7 @@ The VapourSynth script uses `ffms2.Source`, optional `std.CropAbs` when `--autoc
 Arguments used to start `xav` using the SVT-AV1 encoder (as used in `xav_automation.py`):
 ```text
 taskset -c 0-<last_allowed> xav -e svt-av1 \
-  -p "--preset <preset> --tune <tune> --crf <crf> --lp <lp>" \
+  -p "--preset <preset> --tune <tune> --crf <crf> --lp <lp> --film-grain <grain> --fgs-seed -1" \
   -w <workers> \
   -b <buff> \
   <intermediate_file> \
@@ -247,5 +251,6 @@ taskset -c 0-<last_allowed> xav -e svt-av1 \
 - `--preset`: Defaults to `1` for ≤1080p, `2` for >1080p (overridable via `--preset`).
 - `--tune`: Defaults to `2` (SSIM) (overridable via `--tune`).
 - `--crf`: Defaults to `30` for all resolutions (overridable via `--crf`). Always passed.
+- `--film-grain` / `--fgs-seed`: Defaults to `--film-grain -1 --fgs-seed -1` (Essential automatic non-denoising grain analysis; requires `v4.3.1-Essential-fast` / `2a341eb3+`). Override with `--grain N` (`-1` to `50`; `--grain 0` omits both flags).
 
-*(Note: `--preset`, `--tune`, and `--crf` can be overridden when executing the script, which modifies the arguments passed to `-p`. No `-a` flag is used — audio processing is handled entirely by the script.)*
+*(Note: `--preset`, `--tune`, `--crf`, and `--grain` can be overridden when executing the script, which modifies the arguments passed to `-p`. No `-a` flag is used — audio processing is handled entirely by the script.)*

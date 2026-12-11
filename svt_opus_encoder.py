@@ -11,6 +11,8 @@
 # ffmpeg is only a fallback if HandBrake produces an empty 1080p SDR file.
 # ≤1080p SDR: --preset 1. Above 1080p or HDR: --preset 2.
 # --crf 30 always (overrides Essential --quality medium, which would be CRF 35 above 1080p).
+# --film-grain -1 --fgs-seed -1 by default (Essential automatic non-denoising grain analysis;
+# use --grain 0 to disable; requires v4.3.1-Essential-fast / 2a341eb3+).
 # Resolution-aware parallelism (reserving the last 2 logical CPUs by default):
 # ≤1080p: --lp 2, allowed//2 workers, --set-thread-affinity 2 (15 workers on 32T).
 # >1080p: --lp 4, allowed//5 workers, --set-thread-affinity 5 (6 workers on 32T).
@@ -70,6 +72,10 @@ PRESET_1080 = 1
 PRESET_4K = 2
 DEFAULT_CRF = 30
 DEFAULT_TUNE = 2
+# SVT-AV1-Essential automatic film grain synthesis (-1 = auto, 0 = off, 1-50 = manual).
+# Requires SVT-AV1-Essential v4.3.1-Essential-fast (2a341eb3+) for fixed auto-FGS.
+DEFAULT_GRAIN = -1
+DEFAULT_FGS_SEED = -1
 AV1AN_RESERVED_THREADS = 2
 # Resolution-aware SVT-AV1-Essential LevelOfParallelism (--lp) per av1an worker.
 # 0 = auto-size a single SVT instance to the allowed CPUs.
@@ -330,15 +336,126 @@ def _clean_console_lines(raw_text):
     return lines
 
 
+def _probe_svt_grain_capabilities():
+    """Probe SvtAv1EncApp --help / --version for auto film-grain (-1) and --fgs-seed support."""
+    caps = {
+        "binary": shutil.which("SvtAv1EncApp"),
+        "probed": False,
+        "auto_grain": False,
+        "fgs_seed": False,
+        "version_line": None,
+        "unpatched_v431_warning": False,
+    }
+    if not caps["binary"]:
+        return caps
+    try:
+        res = subprocess.run(
+            [caps["binary"], "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+        )
+        help_text = res.stdout or ""
+        if "--film-grain" in help_text:
+            caps["probed"] = True
+            caps["auto_grain"] = bool(
+                re.search(r"--film-grain\b[^\n]*-1\b", help_text)
+                or re.search(r"--film-grain\s+-1\b", help_text)
+            )
+            caps["fgs_seed"] = bool(re.search(r"--fgs-seed\b", help_text))
+    except (OSError, subprocess.SubprocessError):
+        return caps
+
+    # Non-blocking heads-up for unpatched v4.3.1 (2026-11-22 / 9f7ebdc5f), which had a
+    # B-frame auto-FGS grain-explosion bug fixed in v4.3.1-Essential-fast (2a341eb3+).
+    try:
+        ver_res = subprocess.run(
+            [caps["binary"], "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+        )
+        ver_text = ver_res.stdout or ""
+        first_line = next((line.strip() for line in ver_text.splitlines() if line.strip()), None)
+        caps["version_line"] = first_line
+        if (
+            "9f7ebdc5f" in ver_text
+            or (
+                re.search(r"SVT-AV1-Essential\s+v4\.3\.1\b(?!-fast)", ver_text)
+                and "2026-11-22" in ver_text
+            )
+        ):
+            caps["unpatched_v431_warning"] = True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return caps
+
+
+def resolve_svt_grain(grain_override=None, svt_caps=None):
+    """Resolve effective (film_grain, use_fgs_seed, warnings) against SvtAv1EncApp capabilities."""
+    requested = svt_grain(grain_override)
+    warnings = []
+    if requested == 0:
+        return 0, False, warnings
+
+    if svt_caps is None:
+        return requested, True, warnings
+
+    if not svt_caps.get("probed"):
+        if requested == -1:
+            warnings.append(
+                "Could not probe SvtAv1EncApp --help in PATH; disabling default --film-grain -1 "
+                "and --fgs-seed -1 for compatibility."
+            )
+            return 0, False, warnings
+        warnings.append(
+            "Could not probe SvtAv1EncApp --help in PATH; omitting --fgs-seed -1 for compatibility."
+        )
+        return requested, False, warnings
+
+    effective_grain = requested
+    if effective_grain == -1 and not svt_caps.get("auto_grain"):
+        warnings.append(
+            "SvtAv1EncApp does not support --film-grain -1 (older SVT-AV1 or non-Essential build); "
+            "omitting --film-grain and --fgs-seed for compatibility."
+        )
+        return 0, False, warnings
+
+    use_fgs_seed = bool(svt_caps.get("fgs_seed"))
+    if not use_fgs_seed:
+        warnings.append(
+            "SvtAv1EncApp does not support --fgs-seed; omitting --fgs-seed -1."
+        )
+
+    if effective_grain == -1 and svt_caps.get("unpatched_v431_warning"):
+        warnings.append(
+            "SvtAv1EncApp appears to be unpatched SVT-AV1-Essential v4.3.1 (9f7ebdc5f / 2026-11-22), "
+            "which had a B-frame auto-FGS grain bug; updating to v4.3.1-Essential-fast (2a341eb3+) is recommended."
+        )
+    return effective_grain, use_fgs_seed, warnings
+
+
 def check_tools():
     for tool in REQUIRED_TOOLS:
         if shutil.which(tool) is None:
             print(f"Required tool '{tool}' not found in PATH.")
             sys.exit(1)
     has_soxr = _ffmpeg_has_soxr()
+    svt_caps = _probe_svt_grain_capabilities()
     resampler_note = "soxr (high-precision)" if has_soxr else "swr (default)"
-    print(f"All required tools found. Audio resampler: {resampler_note}")
-    return has_soxr
+    if svt_caps["probed"]:
+        fgs_note = (
+            f"auto-grain={'yes' if svt_caps['auto_grain'] else 'no'}, "
+            f"fgs-seed={'yes' if svt_caps['fgs_seed'] else 'no'}"
+        )
+        if svt_caps["version_line"]:
+            fgs_note = f"{svt_caps['version_line']} ({fgs_note})"
+    else:
+        fgs_note = "SvtAv1EncApp not probed"
+    print(f"All required tools found. Audio resampler: {resampler_note} | SVT-AV1: {fgs_note}")
+    return has_soxr, svt_caps
 
 
 def run_cmd(cmd, capture_output=False, check=True):
@@ -503,7 +620,29 @@ def svt_lp(track, override=None):
     return DEFAULT_LP_4K if is_4k_path(track) else DEFAULT_LP_1080
 
 
-def svt_params_for_track(track, preset_override=None, crf_override=None, grain=None, tune_override=None, lp_override=None):
+def svt_grain(override=None):
+    resolved = int(DEFAULT_GRAIN) if override is None else int(override)
+    return max(-1, min(50, resolved))
+
+
+def svt_grain_label(grain, use_fgs_seed=True):
+    if grain == 0:
+        return "0 (off)"
+    seed_note = f", --fgs-seed {DEFAULT_FGS_SEED}" if use_fgs_seed else ""
+    if grain == -1:
+        return f"-1 (auto{seed_note})"
+    return f"{grain} (--fgs-seed {DEFAULT_FGS_SEED})" if use_fgs_seed else f"{grain}"
+
+
+def svt_params_for_track(
+    track,
+    preset_override=None,
+    crf_override=None,
+    grain=None,
+    tune_override=None,
+    lp_override=None,
+    svt_caps=None,
+):
     params = dict(SVT_AV1_BASE)
     params["preset"] = svt_preset(track, preset_override)
     params["crf"] = int(crf_override) if crf_override is not None else DEFAULT_CRF
@@ -513,8 +652,11 @@ def svt_params_for_track(track, preset_override=None, crf_override=None, grain=N
         params["color-primaries"] = 9
         params["matrix-coefficients"] = 9
         params["transfer-characteristics"] = 18 if is_hlg(track) else 16
-    if grain is not None:
-        params["film-grain"] = grain
+    resolved_grain, use_fgs_seed, _ = resolve_svt_grain(grain, svt_caps=svt_caps)
+    if resolved_grain != 0:
+        params["film-grain"] = resolved_grain
+        if use_fgs_seed:
+            params["fgs-seed"] = DEFAULT_FGS_SEED
     return params
 
 
@@ -3362,6 +3504,7 @@ def convert_video(
     lp_override=None,
     workers_override=None,
     reserved_threads=AV1AN_RESERVED_THREADS,
+    svt_caps=None,
 ):
     print("  --- Starting Video Processing ---")
     vpy_file = Path(f"{file_path.stem}.vpy")
@@ -3399,6 +3542,7 @@ def convert_video(
     with vpy_file.open("w", encoding="utf-8") as f:
         f.write("\n".join(vpy_lines) + "\n")
 
+    resolved_grain, use_fgs_seed, grain_warnings = resolve_svt_grain(grain, svt_caps=svt_caps)
     params = svt_params_for_track(
         track,
         preset_override=preset_override,
@@ -3406,6 +3550,7 @@ def convert_video(
         grain=grain,
         tune_override=tune_override,
         lp_override=lp_override,
+        svt_caps=svt_caps,
     )
     av1an_video_params_str = av1an_svt_param_string(params)
     lp = params["lp"]
@@ -3429,8 +3574,11 @@ def convert_video(
     print(
         f"    - preset: {params['preset']}  crf: {params['crf']}  "
         f"tune: {tune} ({TUNE_NAMES.get(tune, '?')})  "
+        f"film-grain: {svt_grain_label(resolved_grain, use_fgs_seed)}  "
         f"matrix_in: {matrix_in}"
     )
+    for warn in grain_warnings:
+        print(f"    - WARNING: {warn}")
     print(f"    - Using SVT-AV1 parameters: {av1an_video_params_str}")
 
     if file_is_usable(encoded_video_file):
@@ -3523,7 +3671,10 @@ def main(
     workers=None,
     reserved_threads=AV1AN_RESERVED_THREADS,
 ):
-    has_soxr = check_tools()
+    has_soxr, svt_caps = check_tools()
+    _, _, startup_grain_warnings = resolve_svt_grain(grain, svt_caps=svt_caps)
+    for warn in startup_grain_warnings:
+        print(f"WARNING: {warn}")
     effective_norm_tp = DEFAULT_NORM_TP if norm_tp is None else norm_tp
     effective_downmix_mode = downmix_mode or DEFAULT_DOWNMIX_MODE
     current_dir = Path(".")
@@ -3617,6 +3768,7 @@ def main(
                 lp_override=lp,
                 workers_override=workers,
                 reserved_threads=reserved_threads,
+                svt_caps=svt_caps,
             )
 
             muxed = Path(f"output-{file_path.name}")
@@ -3753,7 +3905,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--grain",
         type=int,
-        help="Set the film-grain value (number). Adjusts the film grain synthesis level. (If omitted, grain synthesis is disabled.)",
+        default=None,
+        metavar="N",
+        help=(
+            "SVT-AV1-Essential --film-grain level (-1 to 50). "
+            f"Default: {DEFAULT_GRAIN} (automatic non-denoising grain analysis, with --fgs-seed {DEFAULT_FGS_SEED}; "
+            "requires SVT-AV1-Essential v4.3.1-Essential-fast / 2a341eb3+). "
+            "Pass 0 to disable film grain synthesis, or 1-50 for a fixed grain level."
+        ),
     )
     parser.add_argument(
         "--tune",
@@ -3828,6 +3987,8 @@ if __name__ == "__main__":
         help="Keep every font attachment. Default: drop fonts not used by remaining ASS/SSA tracks. A font that cannot be read is kept.",
     )
     args = parser.parse_args()
+    if args.grain is not None and not (-1 <= args.grain <= 50):
+        parser.error("--grain must be between -1 and 50")
     main(
         no_downmix=args.no_downmix,
         downmix_mode=args.downmix or DEFAULT_DOWNMIX_MODE,
