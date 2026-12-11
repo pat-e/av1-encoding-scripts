@@ -320,13 +320,107 @@ def _clean_console_lines(raw_text):
     return lines
 
 
-def check_tools():
-    for tool in REQUIRED_TOOLS:
-        if shutil.which(tool) is None:
-            print(f"Required tool '{tool}' not found in PATH.")
-            sys.exit(1)
-    has_soxr = _ffmpeg_has_soxr()
+def _probe_vapoursynth_ffms2():
+    """Check whether Python vapoursynth and its ffms2 plugin are loadable."""
+    try:
+        import vapoursynth as vs
+    except ImportError:
+        return False, False
+    try:
+        return True, hasattr(vs.core, "ffms2")
+    except Exception:
+        return True, False
+
+
+def _probe_aomenc_capabilities():
+    """Probe aomenc --help for encoder version line and --tune-content psy support."""
+    caps = {
+        "binary": shutil.which("aomenc"),
+        "probed": False,
+        "tune_psy": False,
+        "version_line": None,
+    }
+    if not caps["binary"]:
+        return caps
+    try:
+        res = subprocess.run(
+            [caps["binary"], "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+        )
+        help_text = res.stdout or ""
+        if "--tune-content" in help_text:
+            caps["probed"] = True
+            m_tc = re.search(r"--tune-content=[^\n]*(?:\n\s+[^\n]+)?", help_text)
+            if m_tc and re.search(r"\bpsy\b", m_tc.group(0)):
+                caps["tune_psy"] = True
+            m_ver = re.search(r"AOMedia Project AV1 Encoder[^\n]+", help_text)
+            if m_ver:
+                caps["version_line"] = m_ver.group(0).strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return caps
+
+
+def check_tools(report_only=False):
+    missing = [tool for tool in REQUIRED_TOOLS if shutil.which(tool) is None]
+    has_aom_bin = shutil.which("aomenc") is not None
+    has_soxr = _ffmpeg_has_soxr() if "ffmpeg" not in missing else False
     resampler_note = "soxr (high-precision)" if has_soxr else "swr (default)"
+
+    if report_only:
+        has_fonttools = fonttools_available()
+        has_vs, has_ffms2 = _probe_vapoursynth_ffms2()
+        aom_caps = _probe_aomenc_capabilities() if has_aom_bin else None
+        print("Tool check (no encode)")
+        for tool in REQUIRED_TOOLS:
+            state = "OK" if tool not in missing else "MISSING"
+            print(f"  {state:7} {tool}")
+        print(f"  {'OK' if has_aom_bin else 'MISSING':7} aomenc")
+        print(f"  {'OK' if has_vs else 'MISSING':7} vapoursynth (Python package)")
+        if has_vs:
+            if has_ffms2:
+                print("  OK      vapoursynth plugin: ffms2")
+            else:
+                print("  MISSING vapoursynth plugin: ffms2")
+                print("          Arch: install ffms2 and set VAPOURSYNTH_EXTRA_PLUGIN_PATH=/usr/lib/vapoursynth")
+        if has_fonttools:
+            print("  OK      fonttools (Python package)")
+        else:
+            print("  MISSING fonttools (Python package)")
+            print("          Arch: sudo pacman -S python-fonttools")
+            print("          Else: pip install fonttools")
+            print("          Without it, font cleanup is skipped and every font stays attached.")
+        if "ffmpeg" not in missing:
+            print(f"  INFO    ffmpeg audio resampler: {resampler_note}")
+        if aom_caps and aom_caps["probed"]:
+            psy_note = "yes" if aom_caps["tune_psy"] else "no (requires aom-psy101 for --tune-content psy)"
+            ver_prefix = f"{aom_caps['version_line']} | " if aom_caps["version_line"] else ""
+            print(f"  INFO    aomenc: {ver_prefix}tune-content=psy: {psy_note}")
+        missing_all = list(missing)
+        if not has_aom_bin:
+            missing_all.append("aomenc")
+        if not has_vs:
+            missing_all.append("vapoursynth")
+        elif not has_ffms2:
+            missing_all.append("vapoursynth-ffms2")
+        if missing_all:
+            print(f"Missing required tools: {', '.join(missing_all)}")
+            sys.exit(1)
+        if aom_caps and aom_caps["probed"] and not aom_caps["tune_psy"]:
+            print("WARNING: aomenc does not advertise --tune-content psy (aom-psy101 is required).")
+        if not has_fonttools:
+            print("Required tools are present. fonttools is missing, so font cleanup will be skipped.")
+            sys.exit(1)
+        print("All tools available.")
+        return has_soxr
+
+    if missing:
+        for tool in missing:
+            print(f"Required tool '{tool}' not found in PATH.")
+        sys.exit(1)
     print(f"All required tools found. Audio resampler: {resampler_note}")
     return has_soxr
 
@@ -3442,7 +3536,22 @@ def main(
     norm_tp=None,
     no_norm=False,
     no_font_clean=False,
+    check_only=False,
 ):
+    if check_only:
+        workers, total_cores = av1an_worker_count()
+        cq = int(crf) if crf is not None else DEFAULT_CQ
+        grain_str = f", --photon-noise {grain}" if grain is not None else ", photon-noise off"
+        print(
+            f"av1an (aom-psy101) CPU plan: {total_cores} logical CPUs, "
+            f"-w {workers}, --set-thread-affinity 2, --threads {AOM_AV1_BASE['threads']}, --passes 2"
+        )
+        print(
+            f"  all resolutions: --cq-level {cq}, --cpu-used {AOM_AV1_BASE['cpu-used']}, "
+            f"--tune-content {AOM_AV1_BASE['tune-content']}, --tune {AOM_AV1_BASE['tune']}{grain_str}"
+        )
+        check_tools(report_only=True)
+        return
     has_soxr = check_tools()
     effective_norm_tp = DEFAULT_NORM_TP if norm_tp is None else norm_tp
     effective_downmix_mode = downmix_mode or DEFAULT_DOWNMIX_MODE
@@ -3689,6 +3798,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Keep every font attachment. Default: drop fonts not used by remaining ASS/SSA tracks. A font that cannot be read is kept.",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Check required tools, aomenc (aom-psy101), VapourSynth/ffms2, and fonttools, then exit. Does not encode.",
+    )
     args = parser.parse_args()
     main(
         no_downmix=args.no_downmix,
@@ -3700,4 +3814,5 @@ if __name__ == "__main__":
         norm_tp=args.norm_tp,
         no_norm=args.no_norm,
         no_font_clean=args.nofontsclean,
+        check_only=args.check,
     )

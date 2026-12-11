@@ -82,6 +82,7 @@ aom_opus_encoder.py [options]
 *   `--norm-tp <float>`: True-peak ceiling in dBTP (default: `-1.5`).
 *   `--no-norm`: Disable loudness normalization completely (single-pass audio encode).
 *   `--nofontsclean`, `-nfc`: Keep every font attachment. Default: drop fonts that remaining ASS/SSA tracks do not name. A font that cannot be read is kept.
+*   `--check`: Check required tools, `aomenc` (`aom-psy101`), VapourSynth/`ffms2`, and `fonttools`, print the CPU/encoder plan, and exit without encoding.
 
 **Workflow specific to `aom_opus_encoder.py`:**
 1. **Detection**: Same MediaInfo HDR/4K rules as `svt_opus_encoder.py`. 10-bit BT.709 Hi10p stays SDR.
@@ -110,6 +111,7 @@ svt_opus_encoder.py [options]
 *   `--norm-tp <float>`: True-peak ceiling in dBTP (default: `-1.5`).
 *   `--no-norm`: Disable loudness normalization completely (single-pass audio encode).
 *   `--nofontsclean`, `-nfc`: Keep every font attachment. Default: drop fonts that remaining ASS/SSA tracks do not name. A font that cannot be read is kept.
+*   `--check`: Check required tools, `SvtAv1EncApp` capabilities, VapourSynth/`ffms2`, and `fonttools`, print the CPU/encoder plan, and exit without encoding.
 
 **Workflow specific to `svt_opus_encoder.py`:**
 1. **Detection**: MediaInfo HDR format/transfer (PQ/HLG/DoVi) and height `>1080` choose the encode path. 10-bit BT.709 Hi10p stays SDR.

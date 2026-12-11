@@ -437,13 +437,31 @@ def resolve_svt_grain(grain_override=None, svt_caps=None):
     return effective_grain, use_fgs_seed, warnings
 
 
-def check_tools():
-    for tool in REQUIRED_TOOLS:
-        if shutil.which(tool) is None:
-            print(f"Required tool '{tool}' not found in PATH.")
-            sys.exit(1)
-    has_soxr = _ffmpeg_has_soxr()
-    svt_caps = _probe_svt_grain_capabilities()
+def _probe_vapoursynth_ffms2():
+    """Check whether Python vapoursynth and its ffms2 plugin are loadable."""
+    try:
+        import vapoursynth as vs
+    except ImportError:
+        return False, False
+    try:
+        return True, hasattr(vs.core, "ffms2")
+    except Exception:
+        return True, False
+
+
+def check_tools(report_only=False, svt_caps=None):
+    missing = [tool for tool in REQUIRED_TOOLS if shutil.which(tool) is None]
+    has_svt_bin = shutil.which("SvtAv1EncApp") is not None
+    has_soxr = _ffmpeg_has_soxr() if "ffmpeg" not in missing else False
+    if svt_caps is None:
+        svt_caps = _probe_svt_grain_capabilities() if has_svt_bin else {
+            "binary": None,
+            "probed": False,
+            "auto_grain": False,
+            "fgs_seed": False,
+            "version_line": None,
+            "unpatched_v431_warning": False,
+        }
     resampler_note = "soxr (high-precision)" if has_soxr else "swr (default)"
     if svt_caps["probed"]:
         fgs_note = (
@@ -454,6 +472,53 @@ def check_tools():
             fgs_note = f"{svt_caps['version_line']} ({fgs_note})"
     else:
         fgs_note = "SvtAv1EncApp not probed"
+
+    if report_only:
+        has_fonttools = fonttools_available()
+        has_vs, has_ffms2 = _probe_vapoursynth_ffms2()
+        print("Tool check (no encode)")
+        for tool in REQUIRED_TOOLS:
+            state = "OK" if tool not in missing else "MISSING"
+            print(f"  {state:7} {tool}")
+        print(f"  {'OK' if has_svt_bin else 'MISSING':7} SvtAv1EncApp")
+        print(f"  {'OK' if has_vs else 'MISSING':7} vapoursynth (Python package)")
+        if has_vs:
+            if has_ffms2:
+                print("  OK      vapoursynth plugin: ffms2")
+            else:
+                print("  MISSING vapoursynth plugin: ffms2")
+                print("          Arch: install ffms2 and set VAPOURSYNTH_EXTRA_PLUGIN_PATH=/usr/lib/vapoursynth")
+        if has_fonttools:
+            print("  OK      fonttools (Python package)")
+        else:
+            print("  MISSING fonttools (Python package)")
+            print("          Arch: sudo pacman -S python-fonttools")
+            print("          Else: pip install fonttools")
+            print("          Without it, font cleanup is skipped and every font stays attached.")
+        if "ffmpeg" not in missing:
+            print(f"  INFO    ffmpeg audio resampler: {resampler_note}")
+        if has_svt_bin:
+            print(f"  INFO    SvtAv1EncApp: {fgs_note}")
+        missing_all = list(missing)
+        if not has_svt_bin:
+            missing_all.append("SvtAv1EncApp")
+        if not has_vs:
+            missing_all.append("vapoursynth")
+        elif not has_ffms2:
+            missing_all.append("vapoursynth-ffms2")
+        if missing_all:
+            print(f"Missing required tools: {', '.join(missing_all)}")
+            sys.exit(1)
+        if not has_fonttools:
+            print("Required tools are present. fonttools is missing, so font cleanup will be skipped.")
+            sys.exit(1)
+        print("All tools available.")
+        return has_soxr, svt_caps
+
+    if missing:
+        for tool in missing:
+            print(f"Required tool '{tool}' not found in PATH.")
+        sys.exit(1)
     print(f"All required tools found. Audio resampler: {resampler_note} | SVT-AV1: {fgs_note}")
     return has_soxr, svt_caps
 
@@ -3667,10 +3732,50 @@ def main(
     norm_tp=None,
     no_norm=False,
     no_font_clean=False,
+    check_only=False,
     lp=None,
     workers=None,
     reserved_threads=AV1AN_RESERVED_THREADS,
 ):
+    if check_only:
+        svt_caps = _probe_svt_grain_capabilities()
+        p_grain, p_fgs_seed, grain_warnings = resolve_svt_grain(grain, svt_caps=svt_caps)
+        if p_grain == 0:
+            grain_str = ", film-grain off"
+        elif p_fgs_seed:
+            grain_str = f", --film-grain {p_grain}, --fgs-seed {DEFAULT_FGS_SEED}"
+        else:
+            grain_str = f", --film-grain {p_grain}"
+        base_plan = av1an_worker_plan(
+            lp=svt_lp({"Height": str(HEIGHT_4K)}, lp),
+            workers_override=workers,
+            reserved_threads=reserved_threads,
+        )
+        print(
+            f"av1an (SVT-AV1) CPU plan: {base_plan['total']} logical CPUs "
+            f"({base_plan['allowed']} allowed, last {base_plan['total'] - base_plan['allowed']} reserved)"
+        )
+        for label, sample_track in (
+            (f"<={HEIGHT_4K}p SDR:", {"Height": str(HEIGHT_4K)}),
+            (f">{HEIGHT_4K}p / HDR:", {"Height": str(HEIGHT_4K * 2)}),
+        ):
+            p_preset = svt_preset(sample_track, preset)
+            p_crf = int(crf) if crf is not None else DEFAULT_CRF
+            p_tune = int(tune) if tune is not None else DEFAULT_TUNE
+            p_lp = svt_lp(sample_track, lp)
+            w_plan = av1an_worker_plan(
+                lp=p_lp,
+                workers_override=workers,
+                reserved_threads=reserved_threads,
+            )
+            print(
+                f"  {label:13} --preset {p_preset}, --crf {p_crf}, --tune {p_tune}, --lp {p_lp}, "
+                f"-w {w_plan['workers']}, --set-thread-affinity {w_plan['thread_affinity']}{grain_str}"
+            )
+        for warn in grain_warnings:
+            print(f"WARNING: {warn}")
+        check_tools(report_only=True, svt_caps=svt_caps)
+        return
     has_soxr, svt_caps = check_tools()
     _, _, startup_grain_warnings = resolve_svt_grain(grain, svt_caps=svt_caps)
     for warn in startup_grain_warnings:
@@ -3986,6 +4091,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Keep every font attachment. Default: drop fonts not used by remaining ASS/SSA tracks. A font that cannot be read is kept.",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Check required tools, SvtAv1EncApp capabilities, VapourSynth/ffms2, and fonttools, then exit. Does not encode.",
+    )
     args = parser.parse_args()
     if args.grain is not None and not (-1 <= args.grain <= 50):
         parser.error("--grain must be between -1 and 50")
@@ -4001,6 +4111,7 @@ if __name__ == "__main__":
         norm_tp=args.norm_tp,
         no_norm=args.no_norm,
         no_font_clean=args.nofontsclean,
+        check_only=args.check,
         lp=args.lp,
         workers=args.workers,
         reserved_threads=args.reserve_threads,
