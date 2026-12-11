@@ -24,7 +24,11 @@ The scripts require several external tools to be installed and available in your
 *   **av1an**: The core chunking encoder used by `svt_opus_encoder.py` and `aom_opus_encoder.py` to run multiple encode workers in parallel.
 *   **HandBrakeCLI**: Used as a CFR pre-processor when a re-encode is required. `svt_opus_encoder.py` and `aom_opus_encoder.py` use it for ≤1080p SDR and for VFR 4K/HDR. `xav_automation.py` uses it unless packets prove CFR, MediaInfo is not VFR, and the pixel format is already `yuv420p` or `yuv420p10le`.
 *   **ffmsindex** (ffms2): For indexing the video intermediate for Vapoursynth (`svt_opus_encoder.py` and `aom_opus_encoder.py`).
-*   **Vapoursynth**: Required by `av1an` as the frame server via the generated `.vpy` scripts (`svt_opus_encoder.py` and `aom_opus_encoder.py`).
+*   **Vapoursynth**: Required by `av1an` as the frame server via the generated `.vpy` scripts (`svt_opus_encoder.py` and `aom_opus_encoder.py`). On Arch Linux, `ffms2` installs into `/usr/lib/vapoursynth`, which VapourSynth and `av1an` do not scan by default unless `VAPOURSYNTH_EXTRA_PLUGIN_PATH` is exported:
+    ```bash
+    echo 'export VAPOURSYNTH_EXTRA_PLUGIN_PATH=/usr/lib/vapoursynth' | sudo tee /etc/profile.d/vapoursynth-plugins.sh && source /etc/profile.d/vapoursynth-plugins.sh
+    ```
+    Run `svt_opus_encoder.py --check` or `aom_opus_encoder.py --check` to confirm both Python VapourSynth and `av1an` (`com.vapoursynth.ffms2`) load it.
 *   *(Specific to `aom_opus_encoder.py`)*: **aom-psy101** encoder. You must download the correct version from [Damian101's aom-psy101 GitLab](https://gitlab.com/damian101/aom-psy101).
 *   *(Specific to `svt_opus_encoder.py`)*: **SVT-AV1-Essential** encoder. You must download the correct version from [nekotrix's SVT-AV1-Essential GitHub](https://github.com/nekotrix/SVT-AV1-Essential/).
 *   *(Specific to `xav_automation.py`)*: **xav** chunking encoder (Linux-only — run on Arch Linux / derivatives or WSL with Arch Linux such as `cachyos-wsl`). You must download the source from [emrakyz's xav GitHub](https://github.com/emrakyz/xav) and build it specifically with the SVT-AV1-Essential encoder. xav does not use `av1an`, `ffmsindex`, or VapourSynth. The script pins `xav` with **taskset** (`util-linux`, already on Arch) so the last two logical CPUs stay free for the OS, desktop, and ssh.

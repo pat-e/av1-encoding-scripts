@@ -410,14 +410,20 @@ def check_tools(report_only=False):
                 print("  OK      vapoursynth plugin: ffms2")
             else:
                 print("  MISSING vapoursynth plugin: ffms2")
-                print("          Arch: install ffms2 and set VAPOURSYNTH_EXTRA_PLUGIN_PATH=/usr/lib/vapoursynth")
+                if Path("/etc/profile.d/vapoursynth-plugins.sh").exists() and not os.environ.get("VAPOURSYNTH_EXTRA_PLUGIN_PATH"):
+                    print("          Run in this shell: source /etc/profile.d/vapoursynth-plugins.sh")
+                else:
+                    print("          Arch (one-liner): echo 'export VAPOURSYNTH_EXTRA_PLUGIN_PATH=/usr/lib/vapoursynth' | sudo tee /etc/profile.d/vapoursynth-plugins.sh && source /etc/profile.d/vapoursynth-plugins.sh")
         if "av1an" not in missing:
             if av1an_ffms2 is True:
                 print("  OK      av1an plugin: com.vapoursynth.ffms2")
             elif av1an_ffms2 is False:
                 print("  MISSING av1an plugin: com.vapoursynth.ffms2")
                 print("          av1an --version reports 'com.vapoursynth.ffms2 : Not found'.")
-                print("          Arch: install ffms2 and set VAPOURSYNTH_EXTRA_PLUGIN_PATH=/usr/lib/vapoursynth")
+                if Path("/etc/profile.d/vapoursynth-plugins.sh").exists() and not os.environ.get("VAPOURSYNTH_EXTRA_PLUGIN_PATH"):
+                    print("          Run in this shell: source /etc/profile.d/vapoursynth-plugins.sh")
+                else:
+                    print("          Arch (one-liner): echo 'export VAPOURSYNTH_EXTRA_PLUGIN_PATH=/usr/lib/vapoursynth' | sudo tee /etc/profile.d/vapoursynth-plugins.sh && source /etc/profile.d/vapoursynth-plugins.sh")
         if has_fonttools:
             print("  OK      fonttools (Python package)")
         else:
