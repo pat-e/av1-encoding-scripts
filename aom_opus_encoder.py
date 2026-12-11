@@ -332,6 +332,30 @@ def _probe_vapoursynth_ffms2():
         return True, False
 
 
+def _probe_av1an_ffms2():
+    """Probe `av1an --version` to verify av1an sees the com.vapoursynth.ffms2 plugin."""
+    av1an_bin = shutil.which("av1an")
+    if not av1an_bin:
+        return None, None
+    try:
+        res = subprocess.run(
+            [av1an_bin, "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+        )
+        out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", res.stdout or "")
+        first_line = next((line.strip() for line in out.splitlines() if line.strip()), None)
+        m = re.search(r"com\.vapoursynth\.ffms2\s*:\s*(.+)", out, re.IGNORECASE)
+        if m:
+            status = m.group(1).strip().lower()
+            return (status.startswith("found") and "not found" not in status), first_line
+        return None, first_line
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+
+
 def _probe_aomenc_capabilities():
     """Probe aomenc --help for encoder version line and --tune-content psy support."""
     caps = {
@@ -373,6 +397,7 @@ def check_tools(report_only=False):
     if report_only:
         has_fonttools = fonttools_available()
         has_vs, has_ffms2 = _probe_vapoursynth_ffms2()
+        av1an_ffms2, av1an_ver = _probe_av1an_ffms2() if "av1an" not in missing else (None, None)
         aom_caps = _probe_aomenc_capabilities() if has_aom_bin else None
         print("Tool check (no encode)")
         for tool in REQUIRED_TOOLS:
@@ -386,6 +411,13 @@ def check_tools(report_only=False):
             else:
                 print("  MISSING vapoursynth plugin: ffms2")
                 print("          Arch: install ffms2 and set VAPOURSYNTH_EXTRA_PLUGIN_PATH=/usr/lib/vapoursynth")
+        if "av1an" not in missing:
+            if av1an_ffms2 is True:
+                print("  OK      av1an plugin: com.vapoursynth.ffms2")
+            elif av1an_ffms2 is False:
+                print("  MISSING av1an plugin: com.vapoursynth.ffms2")
+                print("          av1an --version reports 'com.vapoursynth.ffms2 : Not found'.")
+                print("          Arch: install ffms2 and set VAPOURSYNTH_EXTRA_PLUGIN_PATH=/usr/lib/vapoursynth")
         if has_fonttools:
             print("  OK      fonttools (Python package)")
         else:
@@ -395,6 +427,9 @@ def check_tools(report_only=False):
             print("          Without it, font cleanup is skipped and every font stays attached.")
         if "ffmpeg" not in missing:
             print(f"  INFO    ffmpeg audio resampler: {resampler_note}")
+        if av1an_ver:
+            extra = "" if av1an_ffms2 is not None else " (plugin list not reported by av1an --version)"
+            print(f"  INFO    av1an: {av1an_ver}{extra}")
         if aom_caps and aom_caps["probed"]:
             psy_note = "yes" if aom_caps["tune_psy"] else "no (requires aom-psy101 for --tune-content psy)"
             ver_prefix = f"{aom_caps['version_line']} | " if aom_caps["version_line"] else ""
@@ -406,6 +441,8 @@ def check_tools(report_only=False):
             missing_all.append("vapoursynth")
         elif not has_ffms2:
             missing_all.append("vapoursynth-ffms2")
+        if av1an_ffms2 is False:
+            missing_all.append("av1an-ffms2")
         if missing_all:
             print(f"Missing required tools: {', '.join(missing_all)}")
             sys.exit(1)
