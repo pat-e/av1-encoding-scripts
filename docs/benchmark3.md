@@ -30,6 +30,8 @@ This complements the `xav` scaling benchmarks in [`benchmark.md`](benchmark.md) 
 
 ## 2. Summary Results (All 1,280 Frames)
 
+![AV1 Cross-Encoder Comparison: aom-psy101 vs. SVT-AV1-Essential (av1an & xav)](img/benchmark3_comparison.png)
+
 | Metric | `aom_opus_encoder.py` (`aom-psy101`) | `svt_opus_encoder.py` (`SVT-AV1` via `av1an`) | `xav_automation.py` (`SVT-AV1` via `xav`) |
 |---|---:|---:|---:|
 | **Output resolution** | `1440×1080` | `1440×1080` | `1444×1080` |
