@@ -3431,7 +3431,7 @@ def run_xav(
         f"preset: {preset}  crf: {crf}  "
         f"tune: {tune} ({TUNE_NAMES.get(tune, '?')})  "
         f"film-grain: {xav_grain_label(grain, use_fgs_seed)}  "
-        f"-b {buff}  (no -a: audio is this script)"
+        f"-b {buff}  (no -a: video only, audio handled later in script)"
     )
     for warn in grain_warnings:
         print(f"    - WARNING: {warn}")
