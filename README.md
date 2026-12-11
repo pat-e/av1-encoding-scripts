@@ -8,7 +8,7 @@ Batch-encode `.mkv` files to **AV1** video and **Opus** audio. Drop your MKVs in
 | :--- | :--- | :--- |
 | [`xav_automation.py`](xav_automation.py) | [xav](https://github.com/emrakyz/xav) + [SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential/) | Native autocrop/chunking, packet-CFR probe, CRF 30 (default). |
 | [`svt_opus_encoder.py`](svt_opus_encoder.py) | [SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential/) via av1an | Auto SDR/HDR & 1080p/4K, CRF 30, tune SSIM. |
-| [`aom_opus_encoder.py`](aom_opus_encoder.py) | [aom-psy101](https://gitlab.com/damian101/aom-psy101) via av1an | Auto SDR/HDR & 1080p/4K, two-pass cq-level 25. |
+| [`aom_opus_encoder.py`](aom_opus_encoder.py) | [aom-psy101](https://gitlab.com/damian101/aom-psy101) via av1an | Auto SDR/HDR & 1080p/4K, efficiency-tuned `--tune=ssim --tune-content=psy`, two-pass cq-level 25. |
 | [`cropdetect/cropdetect.py`](cropdetect/cropdetect.py) | ffmpeg cropdetect | Safe crop detection for mixed aspect ratios ([docs](cropdetect/)). |
 | [`tools/deint_degrain.py`](tools/deint_degrain.py) | QTGMC / VIVTC + MDegrain2 | Single-pass 16-bit auto IVTC / QTGMC + MDegrain2 before encoding ([docs](docs/readme_deint_degrain.md)). |
 | [`tools/deinterlace.py`](tools/deinterlace.py) | QTGMC / VIVTC (16-bit) | Standalone auto IVTC (`23.976p`) & 16-bit QTGMC deinterlacing ([docs](docs/readme_deinterlace.md)). |
@@ -30,7 +30,7 @@ xav_automation.py
 
 - **Audio downmix**: `--downmix [nightmode|balanced|standard]` (default `nightmode`), or keep surround via `--no-downmix` / per-file `*.nodownmix.mkv` tag.
 - **Loudness**: `--norm-i` / `--norm-tp` (defaults `-18 LUFS` when downmixing, `-23 LUFS` without downmix; `-1.5 dBTP`, `LRA 50`), or `--no-norm` to skip.
-- **Video**: `--crf`, `--preset`, `--tune`, `--grain` (SVT scripts default to `--film-grain -1 --fgs-seed -1`; `--grain 0` disables), `--autocrop` (av1an scripts), `--lp`, `--workers`, `--reserve-threads` (SVT scripts), `--buff`, `--no-taskset`, `--xav-tui` (`xav_automation.py`), and `--check` (all scripts).
+- **Video**: `--crf`, `--preset` / `--cpu-used`, `--tune`, `--tune-content` (`aom`), `--grain` (SVT scripts default to `--film-grain -1 --fgs-seed -1`; `aom` off by default), `--autocrop` (av1an scripts), `--lp` (SVT), `--threads` (`aom`), `--workers`, `--reserve-threads`, `--buff`, `--no-taskset`, `--xav-tui` (`xav`), and `--check` (all scripts).
 - **Fonts**: Unused ASS/SSA font attachments are cleaned automatically (skip with `--nofontsclean` / `-nfc`).
 
 ## Highlights
@@ -42,7 +42,7 @@ xav_automation.py
 ## Documentation
 
 - **[Full README & details](docs/readme_main.md)** — complete requirements, flags, audio pipeline, and subtitle font cleanup behavior
-- **[Encoding guide](docs/GUIDE.md)** — how each script works and why (HandBrake vs remux, VFR, downmix, folders)
+- **[Encoding guide](docs/GUIDE.md)** — how each script works and why (HandBrake vs remux, VFR, downmix, folders, optimized native `SVT-AV1-Essential` & `aom-psy101` builds)
 - **[Parameters](docs/parameters.md)** — encoder flag tables, loudnorm/downmix specs, CFR probe, and av1an/xav commands
 - **[Benchmarks](docs/benchmark.md)** — measured 7950X3D worker, `--lp`, `-b`, RAM, and preset 0/1/2 comparisons
 - **[Production Benchmarks](docs/benchmark2.md)** — real-world anonymized `xav_automation.py` batch log analysis (old vs. new settings)

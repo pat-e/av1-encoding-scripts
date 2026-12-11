@@ -10,7 +10,7 @@ For a quick summary, see the [main README](../README.md).
 | :--- | :--- | :--- |
 | [`xav_automation.py`](../xav_automation.py) | [xav](https://github.com/emrakyz/xav) + [SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential/) | Native autocrop/chunking. Packet-CFR probe before HandBrake. CRF 30 always (not Essential’s 35 above 1080p). |
 | [`svt_opus_encoder.py`](../svt_opus_encoder.py) | [SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential/) via av1an | Auto SDR/HDR and 1080p/4K. Default CRF 30, tune SSIM. |
-| [`aom_opus_encoder.py`](../aom_opus_encoder.py) | [aom-psy101](https://gitlab.com/damian101/aom-psy101) via av1an | Same prep path as SVT. Default cq-level 25, two-pass. |
+| [`aom_opus_encoder.py`](../aom_opus_encoder.py) | [aom-psy101](https://gitlab.com/damian101/aom-psy101) via av1an | Same prep path as SVT. Efficiency-tuned `--tune=ssim --tune-content=psy`, default cq-level 25, two-pass, resolution-aware workers. |
 | [`cropdetect/cropdetect.py`](../cropdetect/cropdetect.py) | ffmpeg cropdetect | Safe crop for mixed AR (flashbacks, IMAX). Own [readme](../cropdetect/). |
 | [`tools/deint_degrain.py`](../tools/deint_degrain.py) | QTGMC / VIVTC + MDegrain2 | Single-pass 16-bit auto IVTC / QTGMC + MDegrain2 (no intermediate dither/encode). Dedicated [guide](readme_deint_degrain.md). |
 | [`tools/deinterlace.py`](../tools/deinterlace.py) | QTGMC / VIVTC (16-bit) | Standalone auto IVTC (`23.976p`) and 16-bit QTGMC (`very-slow` default) before `mdegrain.py` / `xav_automation.py`. Dedicated [guide](readme_deinterlace.md). |
@@ -40,6 +40,38 @@ xav_automation.py
   Run `svt_opus_encoder.py --check` or `aom_opus_encoder.py --check` to verify `av1an` sees `com.vapoursynth.ffms2`.
 - **Subtitle font cleanup (optional)**: Python [fonttools](https://github.com/fonttools/fonttools) (Arch: `python-fonttools`, otherwise `pip install fonttools`). Without it, unused-font cleanup is skipped and every font stays attached.
 
+### Optimized Native Encoder Builds (Linux / Arch)
+
+For maximum single-machine speed (Clang + Ninja + `-march=native` + AVX-512 + LTO; plus 2-stage PGO for SVT-AV1-Essential):
+
+- **`SVT-AV1-Essential` (`v4.3.1-Essential-fast`):**
+  ```bash
+  cd SVT-AV1-Essential/Build/linux
+  ./build.sh --release --gen Ninja --jobs $(nproc) \
+    --cc clang --cxx clang++ \
+    --static --native --enable-avx512 \
+    --enable-lto --enable-pgo \
+    --enable-dovi --enable-hdr10plus --use-ffms2
+  sudo cp ../../Bin/Release/SvtAv1EncApp ../../Bin/Release/SvtFgEssential ../../Bin/Release/SvtScdEssential /usr/local/bin/
+  ```
+- **`aom-psy101` (`psy101` branch):**
+  ```bash
+  cd aom-psy101
+  cmake -S . -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+    -DCMAKE_C_FLAGS="-march=native -O3" -DCMAKE_CXX_FLAGS="-march=native -O3" \
+    -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
+    -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+    -DENABLE_AVX512=ON \
+    -DCONFIG_AV1_DECODER=0 -DCONFIG_SHARED=0 \
+    -DENABLE_EXAMPLES=ON -DENABLE_TESTS=OFF -DENABLE_DOCS=OFF -DENABLE_TOOLS=OFF
+  cmake --build build -j $(nproc) --target aomenc
+  sudo cp build/aomenc /usr/local/bin/
+  ```
+
+See [GUIDE.md](GUIDE.md) for prerequisite packages and notes (`--clean` runs as a separate command in SVT's `build.sh`; `yasm` avoids a NASM 3.x check error in `aom-psy101`).
+
 ### Helper tools (`tools/`)
 
 [`tools/`](../tools/) has its own programs:
@@ -60,7 +92,7 @@ The full list and `--check` commands are in the [tools README](../tools/).
 - `--norm-i` / `--norm-tp`: Loudness target and true-peak ceiling (defaults −18 LUFS when downmixing / −23 LUFS with `--no-downmix` or a `nodownmix` tag; −1.5 dBTP, LRA 50 LU).
 - `--no-norm`: Skip loudness normalization completely (single-pass audio encode).
 - `--nofontsclean` / `-nfc`: Keep every attached font.
-- `svt_opus_encoder.py` and `xav_automation.py` support `--workers`, `--lp`, and `--reserve-threads`; `xav_automation.py` also supports `--buff`, `--no-taskset`, and `--xav-tui`.
+- All three encoder scripts support `--workers` (SVT / aom / xav), `--reserve-threads`, and `--check`; `svt_opus_encoder.py` and `xav_automation.py` support `--lp`, `aom_opus_encoder.py` supports `--cpu-used`, `--tune-content`, and `--threads`, and `xav_automation.py` also supports `--buff`, `--no-taskset`, and `--xav-tui`.
 - `--check`: Report CPU/encoder plan, required tools, and optional `fonttools` without encoding (supported by all three encoder scripts).
 
 ## Audio & Resume Behavior

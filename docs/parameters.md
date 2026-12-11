@@ -117,42 +117,45 @@ A handful of duration outliers is treated as GOP-start / probe-window noise, not
 ## Encoder-Specific Parameters
 
 ### AomEnc (aom-psy101)
-> **Special Version Repository**: [https://gitlab.com/damian101/aom-psy101](https://gitlab.com/damian101/aom-psy101)
+> **Special Version Repository**: [https://gitlab.com/damian101/aom-psy101](https://gitlab.com/damian101/aom-psy101) (`psy101` branch)
 
-Parameters parsed to the `aom` encoder:
+Parameters passed to the `aom` encoder (as used in `aom_opus_encoder.py`), tuned for maximum quality-per-byte efficiency with chunked `av1an` encoding (no auto grain; `--grain` / `--photon-noise` is off by default):
 
 | Parameter | Value | Description |
 | :--- | :--- | :--- |
 | `--bit-depth` | `10` | Force 10-bit encoding for better color precision and less banding |
-| `--cpu-used` | `2` | Speed preset. Lower is slower/better quality. 4 is default, 2 is slow/high quality |
+| `--cpu-used` | `2` (≤1080p) / `3` (>1080p) | Speed preset (0–6). Lower is slower/higher efficiency; overridable via `--cpu-used` |
 | `--good` | *(flag)* | Good quality mode (deadline preset) |
 | `--end-usage` | `q` | Constant Quality mode |
-| `--cq-level` | `25` | The target quality level (0-63). Lower is better quality/larger file. Always passed. |
-| `--min-q` | `8` | Minimum allowable quantizer to prevent bitrate spikes on flat frames |
-| `--threads` | `2` | Threads per av1an worker |
-| `--tune-content` | `psy` | Specialized tuning for psychovisual quality (needs aom-psy101) |
-| `--tune` | `psnr` | Tune distortion metric for PSNR |
-| `--sharpness` | `2` | Edge protection that won't cause halos in live-action |
-| `--arnr-maxframes` | `7` | Middle-ground temporal filtering (default is 7) |
-| `--arnr-strength` | `2` | Middle-ground filtering strength (default is 5) |
-| `--quant-b-adapt` | `1` | Universal B-frame efficiency |
-| `--frame-parallel` | `1` | Enable frame parallel decoding |
-| `--tile-columns` | `1` | Use 2 tile columns (2^1) for faster decoding |
+| `--cq-level` | `25` | Target quality level (0–63). Lower is higher quality/larger file. Always passed; overridable via `--crf` |
+| `--min-q` | `0` | Allow full quality on clean/flat frames (do not artificially clamp quantizer) |
+| `--threads` | `2` (≤1080p) / `4` (>1080p) | Threads per av1an worker (also sets `--set-thread-affinity`); overridable via `--threads` |
+| `--row-mt` | `1` | Enable row-based multi-threading within each worker |
+| `--tune-content` | `psy` | Psychovisual efficiency mode in `aom-psy101` (keeps loop restoration, 64-pt transforms, and full block RDO; overridable via `--tune-content`) |
+| `--tune` | `ssim` | Perceptual SSIM rate-distortion tuning (`aom-psy101` default; overridable via `--tune`) |
+| `--sharpness` | `2` | Edge protection that avoids halos in live-action |
+| `--arnr-maxframes` | `7` | Temporal AltRef lookahead window |
+| `--arnr-strength` | `1` | Light AltRef temporal filtering for fine texture/grain retention without excessive smoothing |
+| `--quant-b-adapt` | `1` | Universal B-frame quantization efficiency |
+| `--frame-parallel` | `0` | Keep backward CDF probability updates enabled across frames (~1–3% better compression efficiency) |
+| `--auto-tiling` | `0` | Disable `aom-psy101`'s automatic tile splitting so explicit `--tile-columns`/`--tile-rows` control tiling (omitted automatically on mainline `aomenc` without `--auto-tiling`) |
+| `--tile-columns` | `0` (≤1080p) / `1` (>1080p) | Single tile at ≤1080p for max spatial prediction efficiency; 2 tile columns at 4K for decode parallelism |
+| `--tile-rows` | `0` | Single tile row |
 | `--gf-max-pyr-height` | `5` | Golden Frame pyramid height (max is 5) |
-| `--deltaq-mode` | `2` | Enable perceptual quantizer (AQ mode based on variance) |
-| `--enable-keyframe-filtering` | `0` | We disable internal KF filtering as av1an handles chunking |
+| `--deltaq-mode` | `2` (SDR) / `5` (HDR) | Perceptual delta-Q for SDR (`2`), BT.2020 HDR delta-Q for HDR (`5`) |
+| `--enable-keyframe-filtering` | `0` | Disable internal KF filtering so chunk joins in Av1an stay clean |
 | `--disable-kf` | *(flag)* | Disable internal keyframes (av1an inserts them at scene cuts) |
-| `--enable-fwd-kf` | `1` | Enable forward keyframes |
-| `--kf-max-dist` | `9999` | Set max keyframe distance arbitrarily high |
-| `--sb-size` | `64` | Allow the encoder to choose 64x64 or 128x128 superblocks dynamically |
+| `--kf-max-dist` | `9999` | Keep max keyframe distance high within chunks |
+| `--sb-size` | `64` (≤1080p) / `dynamic` (>1080p) | 64×64 superblocks at ≤1080p (tuned for `--tune-content=psy`); dynamic 64/128 at 4K for large smooth areas |
+| `--enable-cdef` | `1` | Explicitly enable CDEF deringing (overrides `aom-psy101`'s `0` default for cleaner small-file compression) |
 | `--enable-chroma-deltaq` | `1` | Enable chroma quantization adjustment |
 | `--enable-qm` | `1` | Enable quantization matrices for better high-frequency detail retention |
-| `--lag-in-frames` | `64` | Max lookahead buffer (default is 19, max is 64) for improved temporal filtering and rate control |
+| `--lag-in-frames` | `64` (≤1080p) / `48` (>1080p) | Lookahead buffer (`aom-psy101` supports up to 128; capped at 48 on 4K to bound per-worker RAM) |
 | `--color-primaries` | `bt709` (SDR) / `bt2020` (HDR) | Color primaries |
 | `--transfer-characteristics`| `bt709` (SDR) / `smpte2084` (PQ) / `arib-std-b67` (HLG) | Transfer characteristics |
 | `--matrix-coefficients` | `bt709` (SDR) / `bt2020ncl` (HDR) | Matrix coefficients. VapourSynth uses `matrix_in_s="709"` or `"2020ncl"` to match. |
 
-*(Note: `--cq-level` defaults to `25` for all resolutions and can be overwritten via `--crf`. `--photon-noise` is omitted by default unless `--grain` is provided. Dolby Vision sources are encoded as HDR10/HLG AV1; Av1an/aom does not emit a DoVi RPU.)*
+*(Note: `--cq-level` defaults to `25` for all resolutions and can be overridden via `--crf`. `--photon-noise` is omitted by default unless `--grain` is provided. Dolby Vision sources are encoded as HDR10/HLG AV1; Av1an/aom does not emit a DoVi RPU.)*
 
 ### SVT-AV1 (SVT-AV1-Essential)
 > **Special Version Repository**: [https://github.com/nekotrix/SVT-AV1-Essential/](https://github.com/nekotrix/SVT-AV1-Essential/)
@@ -202,7 +205,7 @@ av1an -i <vpy_script> -o <encoded_mkv> -n \
   --resume \
   --sc-pix-format yuv420p \
   -c mkvmerge \
-  --set-thread-affinity 2 \
+  --set-thread-affinity <threads> \
   --pix-format yuv420p10le \
   --force \
   --no-defaults \
@@ -210,6 +213,8 @@ av1an -i <vpy_script> -o <encoded_mkv> -n \
   --passes 2 \
   -v "<aom_encoder_parameters_above>"
 ```
+
+`<calculated_workers>` and `--set-thread-affinity` scale with `--threads` after reserving the last 2 logical CPUs (`--reserve-threads`): ≤1080p defaults to `--threads=2`, `allowed // 2` workers (`15` workers on 32 threads); >1080p defaults to `--threads=4`, `allowed // 4` workers (`7` workers on 32 threads). Override with `--threads` / `--workers`.
 
 *(Note: `--photon-noise <int>` is appended to the `av1an` arguments only when `--grain` is provided at runtime.)*
 

@@ -4,8 +4,8 @@ How the batch AV1 scripts run, and why they take the paths they do. Encoder flag
 
 ## Scripts
 
-*   **`aom_opus_encoder.py`**: Uses the `aom` encoder (specifically designed for the `aom-psy101` fork) via `av1an`. Auto-detects SDR vs HDR and 1080p vs 4K with the same intermediate/automation path as `svt_opus_encoder.py`. Default `cq-level` is 25. Av1an worker count is `(cpu_count // 2) - 1`.
-*   **`svt_opus_encoder.py`**: Uses the `svt-av1` encoder (specifically designed for the `SVT-AV1-Essential` fork) via `av1an`. Auto-detects SDR vs HDR and 1080p vs 4K, then selects the matching intermediate, VapourSynth matrix, and SVT color/preset settings. Av1an worker count is `(cpu_count // 2) - 1`.
+*   **`aom_opus_encoder.py`**: Uses the `aom` encoder (specifically designed for the `aom-psy101` fork) via `av1an`. Auto-detects SDR vs HDR and 1080p vs 4K with the same intermediate/automation path as `svt_opus_encoder.py`. Default `cq-level` is 25, `--tune=ssim`, `--tune-content=psy`, `--deltaq-mode=2` (SDR) / `5` (HDR), resolution-aware `--cpu-used` / `--sb-size` / `--tile-columns` / `--threads` / workers (reserving the last 2 logical CPUs).
+*   **`svt_opus_encoder.py`**: Uses the `svt-av1` encoder (specifically designed for the `SVT-AV1-Essential` fork) via `av1an`. Auto-detects SDR vs HDR and 1080p vs 4K, then selects the matching intermediate, VapourSynth matrix, and SVT color/preset/parallelism settings (reserving the last 2 logical CPUs).
 *   **`xav_automation.py`**: Uses the `xav` chunking encoder and `svt-av1` (SVT-AV1-Essential) instead of `av1an`. Features native autocrop, scene-detect, and chunking. A fail-closed packet-PTS CFR probe plus pixel-format checks decide whether to remux video-only or run HandBrake (with format conversion to `yuv420p` / `yuv420p10le` when needed).
 
 A standalone crop detector lives in [`../cropdetect/`](../cropdetect/). The same logic is embedded directly in `svt_opus_encoder.py` and `aom_opus_encoder.py` via `--autocrop` so each encoder script stays self-contained.
@@ -32,6 +32,41 @@ The scripts require several external tools to be installed and available in your
 *   *(Specific to `aom_opus_encoder.py`)*: **aom-psy101** encoder. You must download the correct version from [Damian101's aom-psy101 GitLab](https://gitlab.com/damian101/aom-psy101).
 *   *(Specific to `svt_opus_encoder.py`)*: **SVT-AV1-Essential** encoder. You must download the correct version from [nekotrix's SVT-AV1-Essential GitHub](https://github.com/nekotrix/SVT-AV1-Essential/).
 *   *(Specific to `xav_automation.py`)*: **xav** chunking encoder (Linux-only — run on Arch Linux / derivatives or WSL with Arch Linux such as `cachyos-wsl`). You must download the source from [emrakyz's xav GitHub](https://github.com/emrakyz/xav) and build it specifically with the SVT-AV1-Essential encoder. xav does not use `av1an`, `ffmsindex`, or VapourSynth. The script pins `xav` with **taskset** (`util-linux`, already on Arch) so the last two logical CPUs stay free for the OS, desktop, and ssh.
+
+### Optimized Native Encoder Builds (Single-Machine Linux / Arch)
+
+If you compile the encoders directly on the machine that will run them (no need to copy binaries to older CPUs), these build commands enable native CPU instructions (`-march=native` + AVX-512 on Zen 4/5 or Ice Lake+), static linking, and Clang + `lld` LTO (plus 2-stage PGO for SVT-AV1-Essential). Prerequisites on Arch: `clang`, `lld`, `llvm`, `cmake`, `ninja`, `nasm`, `yasm`, `ffms2` (plus `libdovi` / `libhdr10plus-rs` for DoVi/HDR10+ in SVT-AV1-Essential).
+
+**SVT-AV1-Essential (`v4.3.1-Essential-fast` / `2a341eb3+`):**
+```bash
+git clone https://github.com/nekotrix/SVT-AV1-Essential.git
+cd SVT-AV1-Essential/Build/linux
+# If rebuilding an existing tree, run `./build.sh --clean` first as a separate command (--clean exits immediately).
+./build.sh --release --gen Ninja --jobs $(nproc) \
+  --cc clang --cxx clang++ \
+  --static --native --enable-avx512 \
+  --enable-lto --enable-pgo \
+  --enable-dovi --enable-hdr10plus --use-ffms2
+sudo cp ../../Bin/Release/SvtAv1EncApp ../../Bin/Release/SvtFgEssential ../../Bin/Release/SvtScdEssential /usr/local/bin/
+```
+
+**`aom-psy101` (`psy101` branch, active psychovisual `libaom` fork):**
+```bash
+git clone -b psy101 https://gitlab.com/damian101/aom-psy101.git
+cd aom-psy101
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_C_FLAGS="-march=native -O3" -DCMAKE_CXX_FLAGS="-march=native -O3" \
+  -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
+  -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+  -DENABLE_AVX512=ON \
+  -DCONFIG_AV1_DECODER=0 -DCONFIG_SHARED=0 \
+  -DENABLE_EXAMPLES=ON -DENABLE_TESTS=OFF -DENABLE_DOCS=OFF -DENABLE_TOOLS=OFF
+cmake --build build -j $(nproc) --target aomenc
+sudo cp build/aomenc /usr/local/bin/
+```
+*(Omitting `-DENABLE_NASM=ON` lets CMake use `yasm`, avoiding a NASM 3.x multipass check error on Arch. `CONFIG_AV1_DECODER=0` skips the decoder since `dav1d`/`ffmpeg` handle decoding.)*
 
 ## Features
 
@@ -80,8 +115,14 @@ aom_opus_encoder.py [options]
 *   `--downmix [MODE]`: Stereo downmix profile for multi-channel (`>2ch`) audio tracks (including `>2ch` AAC/Opus): `nightmode` (default, Jellyfin NightmodeDialogue), `balanced` (+6 dB dialogue lift, fuller music/ambience), or `standard` (neutral ITU-R BS.775 / RFC 7845). Mutually exclusive with `--no-downmix`.
 *   `--no-downmix`: Preserve original audio channel layouts (also keeps `>2ch` AAC/Opus untouched; defaults loudness target to `-23.0 LUFS` unless `--norm-i` is set) for the whole batch. Can also be triggered per file without the flag by ending its filename with `nodownmix` right before `.mkv` (case-insensitive; tag is kept in `completed/` and the decision is logged in `conv_logs/`). Stereo/mono AAC/Opus tracks are always remuxed.
 *   `--autocrop`: Automatically detect and crop black bars from the video.
-*   `--grain <int>`: Set the `photon-noise` value for grain synthesis. Disabled by default.
 *   `--crf <int>`: Override aom `cq-level`. Default: 25 for all resolutions (SDR and HDR).
+*   `--cpu-used <int>`: Override aom `--cpu-used` speed preset (`0–6`). Default: `2` for ≤1080p, `3` for >1080p.
+*   `--tune <ssim|psnr>`: Override aom `--tune` metric (default: `ssim`).
+*   `--tune-content <psy|psy101|film|default>`: Override aom `--tune-content` mode (default: `psy` for best quality/size efficiency; `psy101` for high-bitrate sharpness).
+*   `--threads <N>`: Override aom `--threads` (and av1an `--set-thread-affinity`) per worker. Default: `2` for ≤1080p, `4` for >1080p.
+*   `--workers <N>`: Override av1an `-w`. Default is `allowed // threads` after reserving the last 2 logical CPUs (`15` at ≤1080p, `7` at >1080p on a 32-thread CPU).
+*   `--reserve-threads <N>`: Logical CPUs left free for the OS / remote access (default: 2).
+*   `--grain <int>`: Set the `photon-noise` value for grain synthesis. Disabled by default.
 *   `--norm-i <float>`: Target integrated loudness in LUFS (default: `-18.0` when downmixing, `-23.0` with `--no-downmix` or a `nodownmix` tag).
 *   `--norm-tp <float>`: True-peak ceiling in dBTP (default: `-1.5`).
 *   `--no-norm`: Disable loudness normalization completely (single-pass audio encode).
@@ -91,7 +132,7 @@ aom_opus_encoder.py [options]
 **Workflow specific to `aom_opus_encoder.py`:**
 1. **Detection**: Same MediaInfo HDR/4K rules as `svt_opus_encoder.py`. 10-bit BT.709 Hi10p stays SDR.
 2. **Video Preparation**: ≤1080p SDR gets a HandBrake x264 all-intra CFR intermediate. 4K/HDR CFR is an mkvmerge video-only remux. VFR 4K/HDR uses HandBrake `x265_10bit`. ffmpeg is a fallback. The prep file is indexed with `ffmsindex` and fed to VapourSynth (`709` for SDR, `2020ncl` for HDR).
-3. **Video Encode**: `av1an` + aom-psy101, two passes. Workers are `(cpu_count // 2) - 1`. `cq-level` is always 25 unless `--crf` is set. HDR sets BT.2020 / PQ (or HLG) color metadata.
+3. **Video Encode**: `av1an` + `aom-psy101`, two passes. Efficiency-first parameters: `--tune=ssim`, `--tune-content=psy`, `--frame-parallel=0`, `--enable-cdef=1`, `--arnr-strength=1`, `--min-q=0`, `--auto-tiling=0`, `--deltaq-mode=2` (SDR) / `5` (HDR `BT.2020`). Resolution-aware parallelism after reserving the last 2 logical CPUs: ≤1080p uses `--cpu-used=2`, `--sb-size=64`, `--tile-columns=0`, `--lag-in-frames=64`, `--threads=2`, and `allowed // 2` workers (`15` on 32T); >1080p uses `--cpu-used=3`, `--sb-size=dynamic`, `--tile-columns=1`, `--lag-in-frames=48`, `--threads=4`, and `allowed // 4` workers (`7` on 32T). `cq-level` is always 25 unless `--crf` is set; `--grain` / `--photon-noise` is off by default. HDR sets BT.2020 / PQ (or HLG) color metadata.
 4. **Audio / Remux / Failures**: Same as `svt_opus_encoder.py`.
 
 ### `svt_opus_encoder.py`

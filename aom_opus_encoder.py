@@ -9,8 +9,12 @@
 # 4K or HDR CFR: mkvmerge video-only remux (no re-encode; keeps HDR/DoVi track metadata).
 # VFR 4K/HDR (rare): HandBrake x265_10bit CFR fallback.
 # ffmpeg is only a fallback if HandBrake produces an empty 1080p SDR file.
-# --cq-level 25 always (overridable with --crf). Two-pass av1an.
-# Av1an workers: (cpu_count // 2) - 1, not a fixed count.
+# --cq-level 25 always (overridable with --crf). Two-pass av1an. No auto grain (--grain off by default).
+# Efficiency-first aom-psy101 tuning: --tune=ssim, --tune-content=psy, --frame-parallel=0,
+# --enable-cdef=1, --arnr-strength=1, --min-q=0, --auto-tiling=0, --deltaq-mode=2 (SDR) / 5 (HDR).
+# Resolution-aware parallelism (reserving the last 2 logical CPUs by default):
+# ≤1080p: --cpu-used=2, --sb-size=64, --tile-columns=0, --lag-in-frames=64, --threads=2, allowed//2 workers (15 on 32T).
+# >1080p: --cpu-used=3, --sb-size=dynamic, --tile-columns=1, --lag-in-frames=48, --threads=4, allowed//4 workers (7 on 32T).
 # Audio: Stereo/mono AAC & Opus remuxed untouched; >2ch AAC & Opus remuxed when downmix is disabled,
 # or downmixed to stereo Opus when downmix is enabled. All other codecs are encoded to Opus via a
 # zero-temp-FLAC streaming pipeline (ffmpeg -> opusenc -> mkvmerge): layout-aware stereo downmix
@@ -64,6 +68,17 @@ NODOWNMIX_TAG_RE = re.compile(r"(?:^|[._\-\s])nodownmix$", re.IGNORECASE)
 
 HEIGHT_4K = 1080
 DEFAULT_CQ = 25
+CPU_USED_1080 = 2
+CPU_USED_4K = 3
+DEFAULT_TUNE = "ssim"
+TUNE_CHOICES = ("ssim", "psnr")
+DEFAULT_TUNE_CONTENT = "psy"
+TUNE_CONTENT_CHOICES = ("psy", "psy101", "film", "default")
+DEFAULT_THREADS_1080 = 2
+DEFAULT_THREADS_4K = 4
+AV1AN_RESERVED_THREADS = 2
+LAG_1080 = 64
+LAG_4K = 48
 
 DEFAULT_NORM_I = -23.0          # EBU R128 film/surround default (when not downmixing)
 DEFAULT_DOWNMIX_NORM_I = -18.0  # Nightmode / TV / laptop downmix default (LUFS)
@@ -95,30 +110,33 @@ for _i in range(256):
 
 AOM_AV1_BASE = {
     "bit-depth": 10,
-    "cpu-used": 2,
+    "cpu-used": CPU_USED_1080,
     "good": "",
     "end-usage": "q",
     "cq-level": DEFAULT_CQ,
-    "min-q": 8,
-    "threads": 2,
-    "tune-content": "psy",
-    "tune": "psnr",
+    "min-q": 0,
+    "threads": DEFAULT_THREADS_1080,
+    "row-mt": 1,
+    "tune-content": DEFAULT_TUNE_CONTENT,
+    "tune": DEFAULT_TUNE,
     "sharpness": 2,
     "arnr-maxframes": 7,
-    "arnr-strength": 2,
+    "arnr-strength": 1,
     "quant-b-adapt": 1,
-    "frame-parallel": 1,
-    "tile-columns": 1,
+    "frame-parallel": 0,
+    "auto-tiling": 0,
+    "tile-columns": 0,
+    "tile-rows": 0,
     "gf-max-pyr-height": 5,
     "deltaq-mode": 2,
     "enable-keyframe-filtering": 0,
     "disable-kf": "",
-    "enable-fwd-kf": 1,
     "kf-max-dist": 9999,
     "sb-size": "64",
+    "enable-cdef": 1,
     "enable-chroma-deltaq": 1,
     "enable-qm": 1,
-    "lag-in-frames": 64,
+    "lag-in-frames": LAG_1080,
     "color-primaries": "bt709",
     "transfer-characteristics": "bt709",
     "matrix-coefficients": "bt709",
@@ -357,11 +375,12 @@ def _probe_av1an_ffms2():
 
 
 def _probe_aomenc_capabilities():
-    """Probe aomenc --help for encoder version line and --tune-content psy support."""
+    """Probe aomenc --help for encoder version line, --tune-content psy, and --auto-tiling."""
     caps = {
         "binary": shutil.which("aomenc"),
         "probed": False,
         "tune_psy": False,
+        "auto_tiling": False,
         "version_line": None,
     }
     if not caps["binary"]:
@@ -380,6 +399,7 @@ def _probe_aomenc_capabilities():
             m_tc = re.search(r"--tune-content=[^\n]*(?:\n\s+[^\n]+)?", help_text)
             if m_tc and re.search(r"\bpsy\b", m_tc.group(0)):
                 caps["tune_psy"] = True
+            caps["auto_tiling"] = "--auto-tiling" in help_text
             m_ver = re.search(r"AOMedia Project AV1 Encoder[^\n]+", help_text)
             if m_ver:
                 caps["version_line"] = m_ver.group(0).strip()
@@ -388,17 +408,18 @@ def _probe_aomenc_capabilities():
     return caps
 
 
-def check_tools(report_only=False):
+def check_tools(report_only=False, aom_caps=None):
     missing = [tool for tool in REQUIRED_TOOLS if shutil.which(tool) is None]
     has_aom_bin = shutil.which("aomenc") is not None
     has_soxr = _ffmpeg_has_soxr() if "ffmpeg" not in missing else False
+    if aom_caps is None and has_aom_bin:
+        aom_caps = _probe_aomenc_capabilities()
     resampler_note = "soxr (high-precision)" if has_soxr else "swr (default)"
 
     if report_only:
         has_fonttools = fonttools_available()
         has_vs, has_ffms2 = _probe_vapoursynth_ffms2()
         av1an_ffms2, av1an_ver = _probe_av1an_ffms2() if "av1an" not in missing else (None, None)
-        aom_caps = _probe_aomenc_capabilities() if has_aom_bin else None
         print("Tool check (no encode)")
         for tool in REQUIRED_TOOLS:
             state = "OK" if tool not in missing else "MISSING"
@@ -438,8 +459,9 @@ def check_tools(report_only=False):
             print(f"  INFO    av1an: {av1an_ver}{extra}")
         if aom_caps and aom_caps["probed"]:
             psy_note = "yes" if aom_caps["tune_psy"] else "no (requires aom-psy101 for --tune-content psy)"
+            at_note = "yes" if aom_caps["auto_tiling"] else "no"
             ver_prefix = f"{aom_caps['version_line']} | " if aom_caps["version_line"] else ""
-            print(f"  INFO    aomenc: {ver_prefix}tune-content=psy: {psy_note}")
+            print(f"  INFO    aomenc: {ver_prefix}tune-content=psy: {psy_note}, auto-tiling: {at_note}")
         missing_all = list(missing)
         if not has_aom_bin:
             missing_all.append("aomenc")
@@ -458,14 +480,17 @@ def check_tools(report_only=False):
             print("Required tools are present. fonttools is missing, so font cleanup will be skipped.")
             sys.exit(1)
         print("All tools available.")
-        return has_soxr
+        return has_soxr, aom_caps
 
     if missing:
         for tool in missing:
             print(f"Required tool '{tool}' not found in PATH.")
         sys.exit(1)
-    print(f"All required tools found. Audio resampler: {resampler_note}")
-    return has_soxr
+    aom_note = ""
+    if aom_caps and aom_caps.get("version_line"):
+        aom_note = f" | aomenc: {aom_caps['version_line']}"
+    print(f"All required tools found. Audio resampler: {resampler_note}{aom_note}")
+    return has_soxr, aom_caps
 
 
 def run_cmd(cmd, capture_output=False, check=True):
@@ -618,13 +643,46 @@ def path_label(track):
     return f"1080p or lower SDR (height={height})"
 
 
-def aom_params_for_track(track, cq_override=None):
+def aom_cpu_used(track, override=None):
+    if override is not None:
+        return max(0, min(6, int(override)))
+    return CPU_USED_4K if is_4k_path(track) else CPU_USED_1080
+
+
+def aom_threads(track, override=None):
+    if override is not None:
+        return max(1, int(override))
+    return DEFAULT_THREADS_4K if is_4k_path(track) else DEFAULT_THREADS_1080
+
+
+def aom_params_for_track(
+    track,
+    cq_override=None,
+    cpu_used_override=None,
+    tune_override=None,
+    tune_content_override=None,
+    threads_override=None,
+    aom_caps=None,
+):
     params = dict(AOM_AV1_BASE)
+    is_4k = is_4k_path(track)
+    hdr = is_hdr(track)
+    params["cpu-used"] = aom_cpu_used(track, cpu_used_override)
     params["cq-level"] = int(cq_override) if cq_override is not None else DEFAULT_CQ
-    if is_hdr(track):
+    params["threads"] = aom_threads(track, threads_override)
+    params["tune"] = tune_override or DEFAULT_TUNE
+    params["tune-content"] = tune_content_override or DEFAULT_TUNE_CONTENT
+    params["tile-columns"] = 1 if is_4k else 0
+    params["tile-rows"] = 0
+    params["sb-size"] = "dynamic" if is_4k else "64"
+    params["lag-in-frames"] = LAG_4K if is_4k else LAG_1080
+    params["deltaq-mode"] = 5 if hdr else 2
+    if hdr:
         params["color-primaries"] = "bt2020"
         params["matrix-coefficients"] = "bt2020ncl"
         params["transfer-characteristics"] = "arib-std-b67" if is_hlg(track) else "smpte2084"
+    if aom_caps is not None and aom_caps.get("probed") and not aom_caps.get("auto_tiling"):
+        params.pop("auto-tiling", None)
     return params
 
 
@@ -639,10 +697,30 @@ def av1an_aom_param_string(params):
     )
 
 
-def av1an_worker_count():
-    total_cores = os.cpu_count() or 4
-    workers = max(1, (total_cores // 2) - 1)
-    return workers, total_cores
+def av1an_worker_plan(
+    threads=DEFAULT_THREADS_1080,
+    workers_override=None,
+    reserved_threads=AV1AN_RESERVED_THREADS,
+    total_cores=None,
+):
+    """Scale av1an workers and --set-thread-affinity to aomenc --threads, reserving tail CPUs."""
+    total = max(1, int(total_cores if total_cores is not None else (os.cpu_count() or 4)))
+    reserved = max(0, int(reserved_threads))
+    allowed = total - reserved
+    if allowed < 1:
+        allowed = total
+    t = max(1, int(threads))
+    default_workers = max(1, allowed // t)
+    workers = max(1, int(workers_override)) if workers_override is not None else default_workers
+    logic = "allowed" if t == 1 else f"allowed/{t}"
+    return {
+        "total": total,
+        "allowed": allowed,
+        "workers": workers,
+        "threads": t,
+        "thread_affinity": t,
+        "logic": logic,
+    }
 
 
 def intermediate_encoder(track):
@@ -3441,7 +3519,14 @@ def convert_video(
     track,
     autocrop_filter=None,
     cq_override=None,
+    cpu_used_override=None,
+    tune_override=None,
+    tune_content_override=None,
+    threads_override=None,
+    workers_override=None,
+    reserved_threads=AV1AN_RESERVED_THREADS,
     photon_noise=None,
+    aom_caps=None,
 ):
     print("  --- Starting Video Processing ---")
     vpy_file = Path(f"{file_path.stem}.vpy")
@@ -3479,17 +3564,38 @@ def convert_video(
     with vpy_file.open("w", encoding="utf-8") as f:
         f.write("\n".join(vpy_lines) + "\n")
 
-    params = aom_params_for_track(track, cq_override=cq_override)
+    params = aom_params_for_track(
+        track,
+        cq_override=cq_override,
+        cpu_used_override=cpu_used_override,
+        tune_override=tune_override,
+        tune_content_override=tune_content_override,
+        threads_override=threads_override,
+        aom_caps=aom_caps,
+    )
     av1an_video_params_str = av1an_aom_param_string(params)
-    workers, total_cores = av1an_worker_count()
+    plan = av1an_worker_plan(
+        threads=params["threads"],
+        workers_override=workers_override,
+        reserved_threads=reserved_threads,
+    )
+    workers = plan["workers"]
+    total_cores = plan["total"]
+    allowed_cores = plan["allowed"]
+    thread_affinity = plan["thread_affinity"]
+    worker_logic = plan["logic"]
     print(f"    - Path: {path_label(track)}")
     print(
         f"    - Using {workers} workers for av1an "
-        f"(Total Cores: {total_cores}, Logic: (Cores/2)-1)."
+        f"(Total CPUs: {total_cores}, allowed: {allowed_cores}, --threads {params['threads']}, "
+        f"--set-thread-affinity {thread_affinity}, default: {worker_logic})."
     )
     print(
         f"    - cpu-used: {params['cpu-used']}  cq-level: {params['cq-level']}  "
-        f"matrix_in: {matrix_in}"
+        f"tune: {params['tune']}  tune-content: {params['tune-content']}  "
+        f"deltaq: {params['deltaq-mode']}  sb-size: {params['sb-size']}  "
+        f"tiles: {params['tile-columns']}x{params['tile-rows']}  "
+        f"lag: {params['lag-in-frames']}  matrix_in: {matrix_in}"
     )
     print(f"    - Using aom-psy101 parameters: {av1an_video_params_str}")
 
@@ -3502,7 +3608,7 @@ def convert_video(
     av1an_enc_args = [
         "av1an", "-i", str(vpy_file), "-o", str(encoded_video_file), "-n",
         "-e", "aom", "--resume", "--sc-pix-format", "yuv420p", "-c", "mkvmerge",
-        "--set-thread-affinity", "2", "--pix-format", "yuv420p10le", "--force", "--no-defaults",
+        "--set-thread-affinity", str(thread_affinity), "--pix-format", "yuv420p10le", "--force", "--no-defaults",
         "-w", str(workers), "--passes", "2",
     ]
     if photon_noise is not None:
@@ -3574,6 +3680,12 @@ def main(
     downmix_mode=DEFAULT_DOWNMIX_MODE,
     autocrop=False,
     crf=None,
+    cpu_used=None,
+    tune=None,
+    tune_content=None,
+    threads=None,
+    workers=None,
+    reserved_threads=AV1AN_RESERVED_THREADS,
     grain=None,
     norm_i=None,
     norm_tp=None,
@@ -3582,20 +3694,46 @@ def main(
     check_only=False,
 ):
     if check_only:
-        workers, total_cores = av1an_worker_count()
-        cq = int(crf) if crf is not None else DEFAULT_CQ
+        aom_caps = _probe_aomenc_capabilities()
         grain_str = f", --photon-noise {grain}" if grain is not None else ", photon-noise off"
-        print(
-            f"av1an (aom-psy101) CPU plan: {total_cores} logical CPUs, "
-            f"-w {workers}, --set-thread-affinity 2, --threads {AOM_AV1_BASE['threads']}, --passes 2"
+        base_plan = av1an_worker_plan(
+            threads=aom_threads({"Height": str(HEIGHT_4K)}, threads),
+            workers_override=workers,
+            reserved_threads=reserved_threads,
         )
         print(
-            f"  all resolutions: --cq-level {cq}, --cpu-used {AOM_AV1_BASE['cpu-used']}, "
-            f"--tune-content {AOM_AV1_BASE['tune-content']}, --tune {AOM_AV1_BASE['tune']}{grain_str}"
+            f"av1an (aom-psy101) CPU plan: {base_plan['total']} logical CPUs "
+            f"({base_plan['allowed']} allowed, last {base_plan['total'] - base_plan['allowed']} reserved), --passes 2"
         )
-        check_tools(report_only=True)
+        for label, sample_track in (
+            (f"<={HEIGHT_4K}p SDR:", {"Height": str(HEIGHT_4K)}),
+            (f">{HEIGHT_4K}p HDR:", {"Height": str(HEIGHT_4K * 2), "HDR_Format": "HDR10"}),
+        ):
+            p = aom_params_for_track(
+                sample_track,
+                cq_override=crf,
+                cpu_used_override=cpu_used,
+                tune_override=tune,
+                tune_content_override=tune_content,
+                threads_override=threads,
+                aom_caps=aom_caps,
+            )
+            w_plan = av1an_worker_plan(
+                threads=p["threads"],
+                workers_override=workers,
+                reserved_threads=reserved_threads,
+            )
+            print(
+                f"  {label:12} --cpu-used={p['cpu-used']}, --cq-level={p['cq-level']}, "
+                f"--tune={p['tune']}, --tune-content={p['tune-content']}, "
+                f"--deltaq-mode={p['deltaq-mode']}, --sb-size={p['sb-size']}, "
+                f"--tile-columns={p['tile-columns']}, --lag-in-frames={p['lag-in-frames']}, "
+                f"--threads={p['threads']}, -w {w_plan['workers']}, "
+                f"--set-thread-affinity {w_plan['thread_affinity']}{grain_str}"
+            )
+        check_tools(report_only=True, aom_caps=aom_caps)
         return
-    has_soxr = check_tools()
+    has_soxr, aom_caps = check_tools()
     effective_norm_tp = DEFAULT_NORM_TP if norm_tp is None else norm_tp
     effective_downmix_mode = downmix_mode or DEFAULT_DOWNMIX_MODE
     current_dir = Path(".")
@@ -3683,7 +3821,14 @@ def main(
                 track,
                 autocrop_filter=autocrop_filter,
                 cq_override=crf,
+                cpu_used_override=cpu_used,
+                tune_override=tune,
+                tune_content_override=tune_content,
+                threads_override=threads,
+                workers_override=workers,
+                reserved_threads=reserved_threads,
                 photon_noise=grain,
+                aom_caps=aom_caps,
             )
 
             muxed = Path(f"output-{file_path.name}")
@@ -3809,6 +3954,61 @@ if __name__ == "__main__":
         help=f"Override aom cq-level. Default: {DEFAULT_CQ} for all resolutions (SDR and HDR).",
     )
     parser.add_argument(
+        "--cpu-used",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            f"Override aom --cpu-used speed preset (0-6). "
+            f"Default: {CPU_USED_1080} for <={HEIGHT_4K}p, {CPU_USED_4K} for >{HEIGHT_4K}p."
+        ),
+    )
+    parser.add_argument(
+        "--tune",
+        choices=TUNE_CHOICES,
+        default=None,
+        help=f"Override aom --tune distortion metric (default: {DEFAULT_TUNE}).",
+    )
+    parser.add_argument(
+        "--tune-content",
+        choices=TUNE_CONTENT_CHOICES,
+        default=None,
+        help=(
+            f"Override aom --tune-content mode (default: {DEFAULT_TUNE_CONTENT}; "
+            "'psy' is tuned for best quality/size efficiency, 'psy101' for high-bitrate sharpness)."
+        ),
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            f"Override aom --threads (and av1an --set-thread-affinity) per worker. "
+            f"Default: {DEFAULT_THREADS_1080} for <={HEIGHT_4K}p, {DEFAULT_THREADS_4K} for >{HEIGHT_4K}p."
+        ),
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Override av1an -w. Default is allowed // threads after reserving the last "
+            f"{AV1AN_RESERVED_THREADS} logical CPUs (15 at <={HEIGHT_4K}p, 7 at >{HEIGHT_4K}p on 32 threads)."
+        ),
+    )
+    parser.add_argument(
+        "--reserve-threads",
+        type=int,
+        default=AV1AN_RESERVED_THREADS,
+        metavar="N",
+        help=(
+            "Logical CPUs left free for the OS / remote access "
+            f"(default: {AV1AN_RESERVED_THREADS}; 32 threads → 30 allowed CPUs)."
+        ),
+    )
+    parser.add_argument(
         "--grain",
         type=int,
         help="Set the photon-noise value for grain synthesis. Disabled by default.",
@@ -3847,11 +4047,25 @@ if __name__ == "__main__":
         help="Check required tools, aomenc (aom-psy101), VapourSynth/ffms2, and fonttools, then exit. Does not encode.",
     )
     args = parser.parse_args()
+    if args.cpu_used is not None and not (0 <= args.cpu_used <= 6):
+        parser.error("--cpu-used must be between 0 and 6")
+    if args.threads is not None and args.threads < 1:
+        parser.error("--threads must be >= 1")
+    if args.workers is not None and args.workers < 1:
+        parser.error("--workers must be >= 1")
+    if args.reserve_threads < 0:
+        parser.error("--reserve-threads must be >= 0")
     main(
         no_downmix=args.no_downmix,
         downmix_mode=args.downmix or DEFAULT_DOWNMIX_MODE,
         autocrop=args.autocrop,
         crf=args.crf,
+        cpu_used=args.cpu_used,
+        tune=args.tune,
+        tune_content=args.tune_content,
+        threads=args.threads,
+        workers=args.workers,
+        reserved_threads=args.reserve_threads,
         grain=args.grain,
         norm_i=args.norm_i,
         norm_tp=args.norm_tp,
