@@ -46,6 +46,7 @@ xav_automation.py
 - **[Parameters](docs/parameters.md)** — encoder flag tables, loudnorm/downmix specs, CFR probe, and av1an/xav commands
 - **[Benchmarks](docs/benchmark.md)** — measured 7950X3D worker, `--lp`, `-b`, RAM, and preset 0/1/2 comparisons
 - **[Production Benchmarks](docs/benchmark2.md)** — real-world anonymized `xav_automation.py` batch log analysis (old vs. new settings)
+- **[Cross-Encoder Benchmarks](docs/benchmark3.md)** — head-to-head `aom-psy101` vs. `SVT-AV1-Essential` (`av1an` & `xav`) Vship GPU quality, size, and speed comparison
 - **[Deint + Degrain guide](docs/readme_deint_degrain.md)** — unified single-pass 16-bit auto IVTC / QTGMC + MDegrain2 setup, flags, and presets
 - **[Deinterlace guide](docs/readme_deinterlace.md)** — standalone `deinterlace.py` Arch Linux setup (including GCC 16+ `eedi3m`), auto IVTC vs 16-bit QTGMC, flags, and presets
 - **[Tools](tools/)** & **[Cropdetect](cropdetect/)** — standalone helper scripts
