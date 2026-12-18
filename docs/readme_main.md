@@ -85,19 +85,20 @@ The full list and `--check` commands are in the [tools README](../tools/).
 
 ## Common Flags
 
-- `--downmix [nightmode|balanced|standard]`: Stereo downmix profile (default `nightmode`).
+- `--downmix [nightmode|balanced|standard|lfe]`: Stereo downmix profile (default `nightmode`; `lfe` = cinematic full-range fold-down that keeps the LFE through a zero-phase 120 Hz 4th-order Butterworth low-pass).
 - `--no-downmix`: Preserve surround layouts for the whole batch. Can also be enabled per file by ending a filename with `nodownmix` before `.mkv` (e.g. `Movie.2016-GROUP.nodownmix.mkv`, case-insensitive; the tag stays on the output file and the decision is logged in `conv_logs/`).
 - `--autocrop`: Auto-detect and crop black bars (av1an scripts; `xav_automation.py` uses xav's native autocrop).
 - `--crf` / `--preset` / `--tune` / `--grain`: Encoder overrides where supported (`svt_opus_encoder.py` and `xav_automation.py` default to `--grain -1` with `--fgs-seed -1`; pass `--grain 0` to disable).
-- `--norm-i` / `--norm-tp`: Loudness target and true-peak ceiling (defaults −18 LUFS when downmixing / −23 LUFS with `--no-downmix` or a `nodownmix` tag; −1.5 dBTP, LRA 50 LU).
+- `--norm-i` / `--norm-tp`: Loudness target and true-peak ceiling. `--norm-i` defaults per file: −23 LUFS with `--no-downmix` or a `nodownmix` tag, −18 LUFS for `nightmode`/`balanced`, −20 LUFS for `standard`/`lfe` (an explicit `--norm-i` always wins); `--norm-tp` defaults to −1.5 dBTP. The target is reached with one linear gain, or auto-lowered when peaks would exceed the ceiling (never compressed).
 - `--no-norm`: Skip loudness normalization completely (single-pass audio encode).
+- `--verify` / `--no-verify`: Post-encode Opus verification (default on): re-measures every encoded track and warns about clipping, true-peak overshoot, loudness drift, silent/corrupt output, and duration mismatches.
 - `--nofontsclean` / `-nfc`: Keep every attached font.
 - All three encoder scripts support `--workers` (SVT / aom / xav), `--reserve-threads`, and `--check`; `svt_opus_encoder.py` and `xav_automation.py` support `--lp`, `aom_opus_encoder.py` supports `--cpu-used`, `--tune-content`, and `--threads`, and `xav_automation.py` also supports `--buff`, `--no-taskset`, and `--xav-tui`.
 - `--check`: Report CPU/encoder plan, required tools, and optional `fonttools` without encoding (supported by all three encoder scripts).
 
 ## Audio & Resume Behavior
 
-- **Audio**: Stereo/mono AAC & Opus are remuxed untouched; `>2ch` AAC & Opus are remuxed when downmix is disabled, or downmixed to stereo Opus when downmix is enabled. All other codecs stream via a zero-temp-FLAC two-pass loudnorm → single-step 48 kHz `soxr` resample → `opusenc` pipeline (~64 kbps per full-range channel, Lavf/Lavc tags stripped, RFC 7845 `OpusHead` Input Sample Rate restored).
+- **Audio**: Stereo/mono AAC & Opus are remuxed untouched; `>2ch` AAC & Opus are remuxed when downmix is disabled, or downmixed to stereo Opus when downmix is enabled. All other codecs stream via a zero-temp-FLAC pipeline: Pass 1 `ebur128` measurement (I / true peak / LRA) → Pass 2 pure-linear `volume=` gain (target auto-lowered instead of compressing when peaks require) → 48 kHz `soxr` resample only for non-48 kHz sources → `opusenc` (~64 kbps per full-range channel, Lavf/Lavc tags stripped, RFC 7845 `OpusHead` Input Sample Rate restored) → post-encode verification (per-track `[Verify]` lines, a per-file verification summary in `conv_logs/`, an `Audio:` status line on the console, and a batch summary at the end of the run).
 - **Output folders**: `completed/`, `original/`, `failed/`, `conv_logs/`.
 - **Resume**: Encodes resume from `.prep.mkv` / `temp-*.mkv` / `output-*.mkv` when present.
 
@@ -116,6 +117,6 @@ The encode log records one line each for fonts kept, dropped, and missing. Kept 
 ## Further Reading
 
 - How it works and why (HandBrake vs remux, VFR, downmix, folders): **[Encoding guide](GUIDE.md)**
-- Encoder flags, loudnorm, CFR probe, av1an/xav command lines: **[Parameters](parameters.md)**
+- Encoder flags, loudness normalization, downmix profiles, verification, CFR probe, av1an/xav command lines: **[Parameters](parameters.md)**
 
 MIT — see [`LICENSE.md`](../LICENSE.md).

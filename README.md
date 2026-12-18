@@ -28,14 +28,15 @@ xav_automation.py
 
 ### Common Options
 
-- **Audio downmix**: `--downmix [nightmode|balanced|standard]` (default `nightmode`), or keep surround via `--no-downmix` / per-file `*.nodownmix.mkv` tag.
-- **Loudness**: `--norm-i` / `--norm-tp` (defaults `-18 LUFS` when downmixing, `-23 LUFS` without downmix; `-1.5 dBTP`, `LRA 50`), or `--no-norm` to skip.
+- **Audio downmix**: `--downmix [nightmode|balanced|standard|lfe]` (default `nightmode`; `lfe` is a cinematic fold-down that keeps the LFE through a zero-phase 120 Hz low-pass), or keep surround via `--no-downmix` / per-file `*.nodownmix.mkv` tag.
+- **Loudness**: two-pass EBU R128 with one pure linear gain (no compression; the target is auto-lowered when peaks would exceed the ceiling). `--norm-i` defaults per file: `-23 LUFS` without downmix (`--no-downmix` / `*.nodownmix.mkv`), `-18 LUFS` for `nightmode`/`balanced`, `-20 LUFS` for `standard`/`lfe`; `--norm-tp -1.5 dBTP`; `--no-norm` to skip.
+- **Verification**: every encoded Opus track is re-measured (loudness, true peak, LRA, duration) with clipping, overshoot, drift, silence, and duration-mismatch warnings in the log and the per-file/batch summaries (on by default, `--no-verify` to skip).
 - **Video**: `--crf`, `--preset` / `--cpu-used`, `--tune`, `--tune-content` (`aom`), `--grain` (SVT scripts default to `--film-grain -1 --fgs-seed -1`; `aom` off by default), `--autocrop` (av1an scripts), `--lp` (SVT), `--threads` (`aom`), `--workers`, `--reserve-threads`, `--buff`, `--no-taskset`, `--xav-tui` (`xav`), and `--check` (all scripts).
 - **Fonts**: Unused ASS/SSA font attachments are cleaned automatically (skip with `--nofontsclean` / `-nfc`).
 
 ## Highlights
 
-- **Streaming Opus audio**: Stereo/mono AAC & Opus remuxed untouched (`>2ch` remuxed when downmix is off, or downmixed to stereo Opus). Everything else streams via zero-temp-FLAC two-pass `loudnorm` → single-step 48 kHz `soxr` resample → `opusenc` with RFC 7845 sample-rate restoration.
+- **Streaming Opus audio**: Stereo/mono AAC & Opus remuxed untouched (`>2ch` remuxed when downmix is off, or downmixed to stereo Opus). Everything else streams via zero-temp-FLAC: `ebur128` Pass 1 measurement → pure-linear `volume=` gain → 48 kHz `soxr` resample (non-48 kHz sources only) → `opusenc` with RFC 7845 sample-rate restoration → post-encode verification.
 - **Full MKV preservation**: Preserves BCP-47 languages, track titles, sync delays, Matroska flags, chapters, subtitles, and referenced subtitle fonts.
 - **Core requirements**: `ffmpeg`, `ffprobe`, `mkvmerge`, `mkvextract`, `mkvpropedit`, `opusenc`, `mediainfo`, `HandBrakeCLI`, plus `xav` (or `av1an` + `ffmsindex` + VapourSynth). Optional: `fonttools` for unused-font cleanup.
 
@@ -43,7 +44,7 @@ xav_automation.py
 
 - **[Full README & details](docs/readme_main.md)** — complete requirements, flags, audio pipeline, and subtitle font cleanup behavior
 - **[Encoding guide](docs/GUIDE.md)** — how each script works and why (HandBrake vs remux, VFR, downmix, folders, optimized native `SVT-AV1-Essential` & `aom-psy101` builds)
-- **[Parameters](docs/parameters.md)** — encoder flag tables, loudnorm/downmix specs, CFR probe, and av1an/xav commands
+- **[Parameters](docs/parameters.md)** — encoder flag tables, loudness normalization/downmix/verification specs, CFR probe, and av1an/xav commands
 - **[Benchmarks](docs/benchmark.md)** — measured 7950X3D worker, `--lp`, `-b`, RAM, and preset 0/1/2 comparisons
 - **[Production Benchmarks](docs/benchmark2.md)** — real-world anonymized `xav_automation.py` batch log analysis (old vs. new settings)
 - **[Cross-Encoder Benchmarks](docs/benchmark3.md)** — head-to-head `aom-psy101` vs. `SVT-AV1-Essential` (`av1an` & `xav`) Vship GPU quality, size, and speed comparison

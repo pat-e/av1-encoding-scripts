@@ -4,19 +4,50 @@ This document details the configuration parameters used across the AomEnc, SVT-A
 
 ## Audio Loudness Normalization
 
-All scripts use a zero-temp-FLAC streaming two-pass `ffmpeg loudnorm` pipeline (`linear=true`, constant gain + true-peak ceiling) unless `--no-norm` is passed for a single-pass encode. Pass 1 measures integrated loudness, true peak, LRA, and threshold directly from the source MKV (with `-drc_scale 0` and any active downmix filter applied), and Pass 2 streams lossless 24-bit FLAC (`-compression_level 0 -frame_size 4096 -bits_per_raw_sample 24 -fflags +bitexact`) straight into `opusenc`.
+All scripts use a zero-temp-FLAC streaming two-pass EBU R128 pipeline unless `--no-norm` is passed for a single-pass encode. Pass 1 measures integrated loudness, 4× oversampled true peak, and LRA with `ebur128=peak=true` (`:dualmono=true` when the encoded output is mono) directly from the source MKV, with `-drc_scale 0` and any active downmix filter applied first (in float, so downmix peaks above 0 dBFS are measured unclipped). Only the text after the last `[Parsed_ebur128_N @ …] Summary:` marker is parsed, so odd filenames never break parsing. Pass 2 streams lossless 24-bit FLAC (`-compression_level 0 -frame_size 4096 -bits_per_raw_sample 24 -fflags +bitexact`) straight into `opusenc`.
 
-- **Target Integrated Loudness (I)**:
-  - **`-18.0` LUFS** when downmixing is active (default)
-  - **`-23.0` LUFS** (EBU R128 film/surround standard) when `--no-downmix` or a `*nodownmix.mkv` filename tag is active
-- **True Peak Ceiling (TP)**: `-1.5` dBTP
-- **Loudness Range (LRA)**: `50.0` LU (FFmpeg's maximum LRA, preventing premature dynamic mode on wide-dynamic-range cinematic mixes)
-- **Mono handling**: `dual_mono=true` is enabled automatically when the encoded output is mono (`1ch`)
-- **Pass 2 reporting**: `loudnorm` Pass 2 summary lines (including measured/output loudness, true peak, and `Linear` vs `Dynamic` normalization type) are captured in `conv_logs/`
+Pass 2 applies a **single linear gain** computed from the Pass 1 measurement:
 
-The I/TP defaults can be overridden at runtime with `--norm-i` and `--norm-tp`, or normalization can be disabled completely with `--no-norm`.
+```text
+needed_gain     = norm_i  - measured_I
+max_linear_gain = norm_tp - measured_TP
+gain_db         = min(needed_gain, max_linear_gain)      ->  volume=<gain_db>dB
+```
 
-`loudnorm` true-peak analysis internally outputs 192 kHz. The filtergraph resamples once directly to 48 kHz using `aresample=48000:resampler=soxr:precision=28` (when `libsoxr` is built into FFmpeg; otherwise `aresample=48000`) followed by `aformat=sample_fmts=s32:sample_rates=48000`. After `opusenc` finishes, RFC 7845 Section 5.1 `OpusHead` Input Sample Rate and Ogg page 0 CRC-32 are patched when the source sample rate differs from 48000 Hz, so MKV headers still report the original source rate without double resampling.
+- When the target can be reached without exceeding the true-peak ceiling, the output lands on `--norm-i` exactly.
+- When it cannot (typical for wide-dynamic-range film mixes), the target is **auto-lowered** to `measured_I + gain_db` so the loudest peak lands on `--norm-tp`. The log states e.g. *"Target auto-lowered from -20.0 to -23.4 LUFS to preserve dynamic range and stay within -1.5 dBTP without dynamic compression."*
+- The gain is identical for every sample, so LRA, transients, and the mix balance are preserved (no `loudnorm`, no compression, no limiter, and no internal 192 kHz round-trip). The `volume` filter is omitted entirely when `|gain| < 0.0001 dB`.
+- Silent/near-silent tracks (nothing above the BS.1770 −70 LUFS absolute gate) and tracks whose true peak cannot be measured are encoded without gain.
+
+| Parameter | Default | Rationale |
+| :--- | :--- | :--- |
+| `--norm-i` (no downmix: `--no-downmix` or `*nodownmix.mkv`) | `-23.0 LUFS` | EBU R128 programme loudness for surround/film. |
+| `--norm-i` (`nightmode`, `balanced`) | `-18.0 LUFS` | Dialogue-forward stereo for TV / laptop / late-night listening. Surrounds and LFE are attenuated, so the peak-to-loudness ratio is low enough to reach −18 linearly. |
+| `--norm-i` (`standard`, `lfe`) | `-20.0 LUFS` | Full-range cinematic fold-downs keep surround energy (and the LFE). 2 dB more peak headroom so typical film PLRs (18–20 dB) still reach the target linearly instead of being auto-lowered title by title. |
+| `--norm-tp` | `-1.5 dBTP` | Headroom for Opus coding overshoot (~0.1–0.7 dB on band-limited programme material), so decoded output stays below 0 dBTP in practice. The verification pass flags the rare exceptions. |
+| Mono tracks (`1ch`) | dual-mono | Measured as dual-mono so mono dialogue does not play 3 dB louder on stereo speakers. |
+| `--no-norm` | Off | Disables normalization completely (single-pass encode). |
+
+- The default target is resolved **per file** from that file's effective downmix mode, so in one batch `Movie.mkv` (downmixed with `lfe`) gets `-20.0 LUFS` while `Movie.nodownmix.mkv` gets `-23.0 LUFS`. With downmix active, the mode's target also applies to re-encoded tracks that are not downmixed (e.g. a stereo DTS track). An explicit `--norm-i` always overrides these defaults.
+- Accepted ranges: `--norm-i` from `-70` to `-5` LUFS, `--norm-tp` from `-20` to `0` dBTP.
+- There is no LRA option: pure linear gain never changes LRA, so the old `loudnorm` `LRA=50` constant is gone.
+
+Only non-48 kHz sources are resampled: the filtergraph resamples them once directly to 48 kHz using `aresample=48000:resampler=soxr:precision=28` (when `libsoxr` is built into FFmpeg; otherwise `aresample=48000`). Native 48 kHz sources skip `aresample` entirely. Every Pass 2 chain ends with `aformat=sample_fmts=s32:sample_rates=48000`. After `opusenc` finishes, RFC 7845 Section 5.1 `OpusHead` Input Sample Rate and Ogg page 0 CRC-32 are patched when the source sample rate differs from 48000 Hz, so MKV headers still report the original source rate without double resampling.
+
+## Post-Encode Verification
+
+Enabled by default; `--no-verify` skips it for maximum speed. After `opusenc` finishes, each encoded `.opus` file is decoded and measured with the same EBU R128 meter as Pass 1 (`ebur128=peak=true`, dual-mono for mono), and its duration is read with `ffprobe`. Each track logs a `[Verify] Post-Opus: I=… LUFS, TP=… dBTP, LRA=… LU, duration …` line (plus the expected loudness and drift when a gain was applied), the end of the audio stage logs a per-file `Verification Summary (post-Opus, EBU R128)`, the console prints an `Audio:` status line per file (e.g. `4 Opus track(s), 1 remuxed, verified OK`), and a `=== Batch Summary ===` lists every file when the run finishes.
+
+| Check | Warning when | Applies |
+| :--- | :--- | :--- |
+| Clipping risk | post-Opus true peak `> 0.0 dBTP` | always |
+| True-peak overshoot | post-Opus true peak `> --norm-tp + 1.0 dB` (normal Opus overshoot is ~0.1–0.7 dB) | when a gain was applied |
+| Loudness drift | post-Opus integrated loudness deviates `> 1.0 LU` from the effective (possibly auto-lowered) target | when a gain was applied |
+| Silent / corrupt output | no measurable loudness although the source measured non-silent, or the file cannot be decoded | always (with `--no-norm`, any silent output is flagged because the source loudness is unknown) |
+| Duration mismatch | encoded duration differs `> 0.25 s` from the source track's duration | when the source has per-track duration metadata |
+
+- Source durations come from per-track metadata (`DURATION` statistics tags). FFmpeg's Matroska muxer stores the track's *end* timestamp there while `mkvmerge` stores its length, so both interpretations are accepted for delayed tracks. Container-level durations are never used for this check (they may belong to a longer video track).
+- Verification warnings never abort processing; files with warnings are still muxed and reported with `N verification WARNING(S) — see log` in the console and batch summary.
 
 ## Audio Streaming & Layout-Aware Downmixing
 
@@ -27,13 +58,25 @@ Audio tracks are decoded with `-drc_scale 0` (decoder DRC off) and metadata stri
 - **All other audio codecs** (DTS, DTS-HD, TrueHD, AC3, E-AC3, FLAC, PCM, etc.): Encoded to Opus VBR.
 - **Track sync & metadata**: Exact start offsets (ms from `mkvmerge -J` `minimum_timestamp`), BCP-47 languages (`language_ietf`), track names, and Matroska flags (`default`, `forced`, `enabled`, `hearing_impaired`, `visual_impaired`, `text_descriptions`, `commentary`, `original`) are passed directly to `mkvmerge` and preserved.
 
-### Downmix Profiles (`--downmix [MODE]`)
+### Downmix Profiles (`--downmix [nightmode|balanced|standard|lfe]`)
 
-Downmixing is enabled by default (skip globally with `--no-downmix` or per file by ending the filename with a case-insensitive `nodownmix` tag right before `.mkv`, e.g. `Movie.2016-GROUP.nodownmix.mkv`). Filters are selected from `ffprobe`'s exact `channel_layout` (distinguishing e.g. `5.1` back `BL/BR` from `5.1(side)` `SL/SR`, plus `5.0`, `6.1`, `6.1(back)`, `6.1(front)`, `7.1`, `7.1(wide)`, `7.1(wide-side)`, `4.0`, `4.1`, `quad`, `3.0`, `3.0(back)`, `3.1`, `2.1`, positional fallbacks for unlabeled 5/6/8ch tracks, and `aresample=ochl=stereo` for exotic layouts) using `pan '<'` renormalization so mixes cannot clip:
+Downmixing is enabled by default (skip globally with `--no-downmix` or per file by ending the filename with a case-insensitive `nodownmix` tag right before `.mkv`, e.g. `Movie.2016-GROUP.nodownmix.mkv`). Filters are selected from `ffprobe`'s exact `channel_layout` (distinguishing e.g. `5.1` back `BL/BR` from `5.1(side)` `SL/SR`, plus `5.0`, `6.1`, `6.1(back)`, `6.1(front)`, `7.1`, `7.1(wide)`, `7.1(wide-side)`, `4.0`, `4.1`, `quad`, `3.0`, `3.0(back)`, `3.1`, `2.1`, positional fallbacks for unlabeled 5/6/8ch tracks such as PCM-in-MKV, which reports `unknown`, and `aresample=ochl=stereo` for exotic layouts). `nightmode`, `balanced`, and `standard` use `pan '<'` renormalization so mixes cannot clip; `lfe` is described below:
 
 - **`nightmode`** *(default)*: Jellyfin NightmodeDialogue (Collier / Harrelson) — `+10.5 dB` center emphasis, LFE dropped (`FL<FC+0.30*FL+0.30*SL` / `BL`, `7.1` adds both `SL` and `BL` at `0.30`).
 - **`balanced`**: Dialogue-forward balanced mix — `+6 dB` center lift while keeping music & ambience fuller (`FL<FC+0.50*FL+0.40*SL` / `BL`, `7.1` uses `0.35` surrounds).
 - **`standard`**: Neutral ITU-R BS.775 / RFC 7845 stereo downmix (`FL<FL+0.707*FC+0.707*SL` / `BL`, `7.1` uses `0.50` surrounds).
+- **`lfe`**: Cinematic full-range fold-down that **keeps the LFE**:
+
+  ```text
+  L = 1.0*FL + 0.707*FC + 1.0*FLC + 0.707*SL + 0.707*BL + 0.5*BC + 0.8*LFE
+  R = 1.0*FR + 0.707*FC + 1.0*FRC + 0.707*SR + 0.707*BR + 0.5*BC + 0.8*LFE
+  ```
+
+  - The same matrix serves every named layout; channels a layout does not have are ignored. Channels outside the matrix (e.g. height channels of `5.1.2` / `7.1.4`) are dropped and listed in the log.
+  - The LFE is first band-limited by a **zero-phase 120 Hz 4th-order Butterworth low-pass** (`firequalizer`, gain `1/sqrt(1+(f/120)^8)`, `multi=on`, `delay=0.04`, `fixed=on`, `zero_phase=on`): −3 dB at 120 Hz, ≈ −24 dB at 240 Hz; all other channels pass through unchanged.
+  - The LFE is selected by FFmpeg channel ID (`eq(chid,3)`) for named layouts and by position (`eq(ch,3)`) for unnamed 6ch/8ch layouts, where FFmpeg reports no channel ID. Layouts without an LFE (`5.0`, `3.0`, `quad`, …) skip the filter entirely.
+  - `asetpts=PTS-STARTPTS` runs before the filter and `atrim=start=0` after it: the zero-phase FIR emits 40 ms of pre-ringing at negative timestamps, which `atrim` removes, so sync is sample-exact for delayed and non-delayed tracks (container delays are re-applied by `mkvmerge --sync`). The track only gains a 40 ms decay tail at its end.
+  - With normalization on, `pan` uses `=` (no renormalization) in a float pipeline (`aformat=sample_fmts=fltp` first): the sum may exceed 0 dBFS, Pass 1 measures that true peak, and Pass 2's linear gain brings it under `--norm-tp`. With `--no-norm`, or when no gain can be applied (e.g. a silent track), it switches to `<` so the 24-bit FLAC pipe cannot clip. Pass 1 and Pass 2 always use the same matrix when a gain is applied.
 
 ### Opus VBR Bitrates (Quality-First)
 
