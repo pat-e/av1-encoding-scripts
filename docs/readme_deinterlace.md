@@ -32,7 +32,7 @@ Many DVD and TV sources flagged `Interlaced` by MediaInfo are **not** truly inte
      - Temporal stabilization pass 1 (`TR1=2`), 2-pass refined `SourceMatch=3` (restores true original field detail rather than relying on heavy artificial sharpening), `Lossless=2` (re-weaves original scanlines before final stabilization), temporal-spatial clamped resharpening (`SLMode=2`, gentle `Sharpness=0.2`), and final temporal pass (`TR2=2`/`3`) with `Rep2=4` motion-safe shimmer guard.
 
 4. **Progressive `yuv420p10le` encode, remux, and verification:**
-   - Only *after* the video is progressive, converts to `yuv420p10le` using error-diffusion dithering (`Spline36` if subsampling changed, lossless bit-depth dither if already 4:2:0).
+   - Only *after* the video is progressive, applies the optional `--deband`, then converts to `yuv420p10le` using error-diffusion dithering (`Spline36` if subsampling changed, lossless bit-depth dither if already 4:2:0).
    - Encodes visually transparent CFR intermediates matching [`mdegrain.py`](../tools/mdegrain.py):
      - ≤1080p SDR → `libx264` 10-bit CRF 0 `veryfast` `yuv420p10le` (falls back to `libx265` if `libx264` lacks 10-bit).
      - >1080p or HDR → `libx265` 10-bit CRF 0 `superfast` `yuv420p10le`.
@@ -95,7 +95,16 @@ echo 'export VAPOURSYNTH_EXTRA_PLUGIN_PATH=/usr/lib/vapoursynth' | sudo tee /etc
 
 Log out and back in (or run `source /etc/profile.d/vapoursynth-plugins.sh` in your current shell).
 
-### 4. Verify installation
+### 4. Optional: `vszip` for `--deband`
+
+```bash
+paru -S vapoursynth-plugin-vszip
+deinterlace.py --check --deband low
+```
+
+Only needed for `--deband`. `vszip` is API 4 and loads on Arch's VapourSynth R81; `neo_f3kdb` is the fallback for VapourSynth before R81.
+
+### 5. Verify installation
 
 ```bash
 deinterlace.py --check
@@ -117,6 +126,7 @@ You should see `OK` for `ffmpeg`, `ffprobe`, `mkvmerge`, `mediainfo`, `vapoursyn
 | `--source` | `auto` *(default)*, `bestsource`, `ffms2` | Choose VapourSynth source reader (`auto` prefers `bestsource` with `rff=True`, falls back to `ffms2`). |
 | `--cthresh N` | `9` *(default)* | `vivtc.VFM` combing sensitivity threshold (lower = more sensitive to faint combing). |
 | `--mi N` | `80` *(default)* | `vivtc.VFM` minimum combed pixels in a 16×16 block to mark a frame `_Combed == 1`. |
+| `--deband` | `low`, `medium`, `high` *(default off)* | Grain-free deband on the progressive result, before the final dither. Honors TV/PC range; thresholds halved for HDR (PQ/HLG). Needs `vszip`. Not applied to skipped (already progressive) files. |
 | `--reserve-threads N` | `2` *(default)* | Logical CPUs at the high end left free (e.g. 32 threads → CPUs `0-29`). Matches `mdegrain.py` and `xav_automation.py`. |
 | `--probe [MKV ...]` | *(optional paths)* | Inspect one or more MKVs (or all `*.mkv` in the current folder if omitted) and print detected scan type, field order, RFF %, cadence metrics, and recommended mode without encoding or moving files. |
 | `--check` | *(flag)* | Show CPU affinity plan and check all required programs, plugins, and `/etc/profile.d` setup, then exit. |
@@ -157,6 +167,9 @@ deinterlace.py --mode qtgmc --single-rate
 
 # Override field order manually if a source has wrong/missing container flags
 deinterlace.py --bff
+
+# Light deband on the progressive result
+deinterlace.py --deband low
 ```
 
 ### Recommended Pipeline Order
@@ -165,4 +178,4 @@ deinterlace.py --bff
 interlaced/telecined source  →  deinterlace.py  →  [mdegrain.py]  →  [nodownmix-apply.py]  →  xav_automation.py  →  [av1grain.py]
 ```
 
-Always run `deinterlace.py` **before** `mdegrain.py` — never run a progressive temporal denoiser on interlaced or telecined fields. If you want both deinterlacing/IVTC and MDegrain2 in **one single 16-bit pass** (avoiding an extra intermediate encode and dither), use [`tools/deint_degrain.py`](../tools/deint_degrain.py) ([guide](readme_deint_degrain.md)) instead.
+Always run `deinterlace.py` **before** `mdegrain.py` — never run a progressive temporal denoiser on interlaced or telecined fields. If `mdegrain.py` runs next, pass `--deband` there instead, so the denoiser sees the untouched source. If you want both deinterlacing/IVTC and MDegrain2 in **one single 16-bit pass** (avoiding an extra intermediate encode and dither), use [`tools/deint_degrain.py`](../tools/deint_degrain.py) ([guide](readme_deint_degrain.md)) instead.

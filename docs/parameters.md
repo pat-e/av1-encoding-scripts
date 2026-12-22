@@ -4,7 +4,7 @@ This document details the configuration parameters used across the AomEnc, SVT-A
 
 ## Audio Loudness Normalization
 
-All scripts use a zero-temp-FLAC streaming two-pass EBU R128 pipeline unless `--no-norm` is passed for a single-pass encode. Pass 1 measures integrated loudness, 4× oversampled true peak, and LRA with `ebur128=peak=true` (`:dualmono=true` when the encoded output is mono) directly from the source MKV, with `-drc_scale 0` and any active downmix filter applied first (in float, so downmix peaks above 0 dBFS are measured unclipped). Only the text after the last `[Parsed_ebur128_N @ …] Summary:` marker is parsed, so odd filenames never break parsing. Pass 2 streams lossless 24-bit FLAC (`-compression_level 0 -frame_size 4096 -bits_per_raw_sample 24 -fflags +bitexact`) straight into `opusenc`.
+All scripts use a zero-temp-FLAC streaming two-pass EBU R128 pipeline unless `--no-norm` is passed for a single-pass encode. Pass 1 measures integrated loudness, 4× oversampled true peak, and LRA with `ebur128=peak=true` (`:dualmono=true` when the encoded output is mono) directly from the source MKV, with `-drc_scale 0` and the same filter chain as Pass 2 applied first (restoration, downmix or channel mapping, DRC, resample; in float, so downmix peaks above 0 dBFS are measured unclipped). Only the text after the last `[Parsed_ebur128_N @ …] Summary:` marker is parsed, so odd filenames never break parsing. Pass 2 streams lossless 24-bit FLAC (`-compression_level 0 -frame_size 4096 -bits_per_raw_sample 24 -fflags +bitexact`) straight into `opusenc`.
 
 Pass 2 applies a **single linear gain** computed from the Pass 1 measurement:
 
@@ -16,7 +16,7 @@ gain_db         = min(needed_gain, max_linear_gain)      ->  volume=<gain_db>dB
 
 - When the target can be reached without exceeding the true-peak ceiling, the output lands on `--norm-i` exactly.
 - When it cannot (typical for wide-dynamic-range film mixes), the target is **auto-lowered** to `measured_I + gain_db` so the loudest peak lands on `--norm-tp`. The log states e.g. *"Target auto-lowered from -20.0 to -23.4 LUFS to preserve dynamic range and stay within -1.5 dBTP without dynamic compression."*
-- The gain is identical for every sample, so LRA, transients, and the mix balance are preserved (no `loudnorm`, no compression, no limiter, and no internal 192 kHz round-trip). The `volume` filter is omitted entirely when `|gain| < 0.0001 dB`.
+- The gain is identical for every sample, so LRA, transients, and the mix balance are preserved (no `loudnorm` and no internal 192 kHz round-trip; compression and limiting happen only with [`--audio-drc`](#optional-drc-and-restoration)). The `volume` filter is omitted entirely when `|gain| < 0.0001 dB`.
 - Silent/near-silent tracks (nothing above the BS.1770 −70 LUFS absolute gate) and tracks whose true peak cannot be measured are encoded without gain.
 
 | Parameter | Default | Rationale |
@@ -30,9 +30,9 @@ gain_db         = min(needed_gain, max_linear_gain)      ->  volume=<gain_db>dB
 
 - The default target is resolved **per file** from that file's effective downmix mode, so in one batch `Movie.mkv` (downmixed with `lfe`) gets `-20.0 LUFS` while `Movie.nodownmix.mkv` gets `-23.0 LUFS`. With downmix active, the mode's target also applies to re-encoded tracks that are not downmixed (e.g. a stereo DTS track). An explicit `--norm-i` always overrides these defaults.
 - Accepted ranges: `--norm-i` from `-70` to `-5` LUFS, `--norm-tp` from `-20` to `0` dBTP.
-- There is no LRA option: pure linear gain never changes LRA, so the old `loudnorm` `LRA=50` constant is gone.
+- There is no LRA option: linear gain never changes LRA.
 
-Only non-48 kHz sources are resampled: the filtergraph resamples them once directly to 48 kHz using `aresample=48000:resampler=soxr:precision=28` (when `libsoxr` is built into FFmpeg; otherwise `aresample=48000`). Native 48 kHz sources skip `aresample` entirely. Every Pass 2 chain ends with `aformat=sample_fmts=s32:sample_rates=48000`. After `opusenc` finishes, RFC 7845 Section 5.1 `OpusHead` Input Sample Rate and Ogg page 0 CRC-32 are patched when the source sample rate differs from 48000 Hz, so MKV headers still report the original source rate without double resampling.
+Only non-48 kHz sources are resampled: the filtergraph resamples them once directly to 48 kHz using `aresample=48000:resampler=soxr:precision=28` (when `libsoxr` is built into FFmpeg; otherwise `aresample=48000`). Native 48 kHz sources skip `aresample` entirely. The resample sits before the Pass 1 meter, so both passes see the same signal. Every Pass 2 chain ends with `aformat=sample_fmts=s32:sample_rates=48000`. After `opusenc` finishes, RFC 7845 Section 5.1 `OpusHead` Input Sample Rate and Ogg page 0 CRC-32 are patched when the source sample rate differs from 48000 Hz, so MKV headers still report the original source rate without double resampling.
 
 ## Post-Encode Verification
 
@@ -42,29 +42,66 @@ Enabled by default; `--no-verify` skips it for maximum speed. After `opusenc` fi
 | :--- | :--- | :--- |
 | Clipping risk | post-Opus true peak `> 0.0 dBTP` | always |
 | True-peak overshoot | post-Opus true peak `> --norm-tp + 1.0 dB` (normal Opus overshoot is ~0.1–0.7 dB) | when a gain was applied |
-| Loudness drift | post-Opus integrated loudness deviates `> 1.0 LU` from the effective (possibly auto-lowered) target | when a gain was applied |
+| Loudness drift | post-Opus integrated loudness deviates `> 1.0 LU` from the effective (possibly auto-lowered) target; with DRC, a below-target result is only a note because the limiter can trim peaks | when a gain was applied |
 | Silent / corrupt output | no measurable loudness although the source measured non-silent, or the file cannot be decoded | always (with `--no-norm`, any silent output is flagged because the source loudness is unknown) |
 | Duration mismatch | encoded duration differs `> 0.25 s` from the source track's duration | when the source has per-track duration metadata |
 
 - Source durations come from per-track metadata (`DURATION` statistics tags). FFmpeg's Matroska muxer stores the track's *end* timestamp there while `mkvmerge` stores its length, so both interpretations are accepted for delayed tracks. Container-level durations are never used for this check (they may belong to a longer video track).
 - Verification warnings never abort processing; files with warnings are still muxed and reported with `N verification WARNING(S) — see log` in the console and batch summary.
+- After muxing, the final MKV is checked against the source: audio track count, channel count and layout per track, and each track's start relative to video (warning above 50 ms). Problems are reported as `[Final MKV] WARNING` and counted in the summaries. `--no-verify` skips this too.
 
 ## Audio Streaming & Layout-Aware Downmixing
 
 Audio tracks are decoded with `-drc_scale 0` (decoder DRC off) and metadata stripped (`-map_metadata -1`, `-fflags +bitexact`, `opusenc --discard-comments --discard-pictures`).
 
-- **Stereo/mono AAC & Opus (`<=2ch`)**: Always remuxed untouched from the source MKV.
-- **Multi-channel AAC & Opus (`>2ch`)**: Remuxed untouched when downmix is disabled (`--no-downmix` or `*nodownmix.mkv`), or downmixed to stereo Opus when downmix is enabled.
-- **All other audio codecs** (DTS, DTS-HD, TrueHD, AC3, E-AC3, FLAC, PCM, etc.): Encoded to Opus VBR.
+- **Stereo/mono AAC & Opus (`<=2ch`)**: Remuxed untouched from the source MKV, unless `--audio-drc` or `--audio-restore` is set.
+- **Multi-channel AAC & Opus (`>2ch`)**: Remuxed untouched when downmix is disabled (`--no-downmix` or `*nodownmix.mkv`) and no restoration is requested, or downmixed to stereo Opus when downmix is enabled.
+- **All other audio codecs** (DTS, DTS-HD, TrueHD, AC3, E-AC3, FLAC, PCM, etc.): Encoded to Opus VBR, except [Opus-incompatible surround layouts](#surround-layouts-without-downmix) kept without downmix.
 - **Track sync & metadata**: Exact start offsets (ms from `mkvmerge -J` `minimum_timestamp`), BCP-47 languages (`language_ietf`), track names, and Matroska flags (`default`, `forced`, `enabled`, `hearing_impaired`, `visual_impaired`, `text_descriptions`, `commentary`, `original`) are passed directly to `mkvmerge` and preserved.
+
+### Surround Layouts Without Downmix
+
+Opus (RFC 7845 channel mapping family 1) only has fixed speaker layouts for 3–8 channels. With `--no-downmix` or a `nodownmix` tag, each `>2ch` track that needs encoding is matched against them:
+
+| Source layout | Handling |
+| :--- | :--- |
+| `3.0`, `quad`, `5.0`, `5.1`, `6.1`, `7.1` | Encoded as is (the same speakers in another order are reordered with `channelmap`). |
+| `quad(side)`, `5.0(side)`, `5.1(side)`, `6.1(back)` | Relabeled to `quad`, `5.0`, `5.1`, `6.1` with `channelmap`, then encoded. |
+| `2.1`, `4.0`, `3.1`, `6.0`, `7.1(wide)`, `7.1(wide-side)` (SDDS), `5.1.2`, `>8ch`, and any other layout | Original track remuxed untouched (no filters or normalization) instead of moving speakers. |
+| Unknown / unreported layout | AAC & Opus are remuxed; other codecs are encoded with a warning (more than 8ch is remuxed). |
+
+Remuxed incompatible layouts are logged and listed in the `Audio:` summary line.
+
+### Optional DRC and Restoration
+
+Both are off by default, and either one re-encodes AAC/Opus tracks that would otherwise be remuxed.
+
+`--audio-drc {off,mild,moderate,strong}` applies `acompressor` (RMS detection, after any downmix), then `alimiter` (latency-compensated, ceiling `--norm-tp`) after the Pass 2 gain. It only acts on mono/stereo output and is skipped on surround.
+
+| Preset | `acompressor` threshold | Ratio | Attack / release |
+| :--- | ---: | ---: | :--- |
+| `mild` | `0.177` | `1.5` | 20 / 250 ms |
+| `moderate` | `0.125` | `2.5` | 15 / 220 ms |
+| `strong` | `0.063` | `4.0` | 10 / 200 ms |
+
+`--audio-restore FILTERS` takes a comma-separated list. Filters run before downmixing, always in this order:
+
+| Token | FFmpeg filter |
+| :--- | :--- |
+| `declick` | `adeclick` |
+| `declip` | `adeclip` |
+| `fft` | `afftdn=noise_reduction=10:noise_floor=-50` |
+| `nlmeans` | `anlmdn=strength=0.00001:patch=0.002:research=0.006` |
+
+The lookahead delay of `fft` and `nlmeans` is compensated with `apad` + `atrim`, so sync does not move. Surround AAC/Opus with an unknown layout (without downmix) is still remuxed, and so are Opus-incompatible layouts. A run that requests DRC or restoration exits early if FFmpeg lacks a needed filter; `--check` lists them.
 
 ### Downmix Profiles (`--downmix [nightmode|balanced|standard|lfe]`)
 
-Downmixing is enabled by default (skip globally with `--no-downmix` or per file by ending the filename with a case-insensitive `nodownmix` tag right before `.mkv`, e.g. `Movie.2016-GROUP.nodownmix.mkv`). Filters are selected from `ffprobe`'s exact `channel_layout` (distinguishing e.g. `5.1` back `BL/BR` from `5.1(side)` `SL/SR`, plus `5.0`, `6.1`, `6.1(back)`, `6.1(front)`, `7.1`, `7.1(wide)`, `7.1(wide-side)`, `4.0`, `4.1`, `quad`, `3.0`, `3.0(back)`, `3.1`, `2.1`, positional fallbacks for unlabeled 5/6/8ch tracks such as PCM-in-MKV, which reports `unknown`, and `aresample=ochl=stereo` for exotic layouts). `nightmode`, `balanced`, and `standard` use `pan '<'` renormalization so mixes cannot clip; `lfe` is described below:
+Downmixing is enabled by default (skip globally with `--no-downmix` or per file by ending the filename with a case-insensitive `nodownmix` tag right before `.mkv`, e.g. `Movie.2016-GROUP.nodownmix.mkv`). The `pan` matrices are built from the speaker names of `ffprobe`'s `channel_layout` (layout definitions read from the installed `ffmpeg -layouts`), so e.g. `5.1` back `BL/BR` and `5.1(side)` `SL/SR` both map correctly, as do `6.0`, `7.0`, and `5.1.2`. Speakers a mix leaves out (e.g. height channels, or LFE) are listed in the log. Unlabeled 5/6/8ch tracks (e.g. PCM-in-MKV reporting `unknown`) are assumed to be `5.0` / `5.1` / `7.1`, other unknown layouts use `aresample=ochl=stereo`, and both log a warning. `nightmode`, `balanced`, and `standard` use `pan '<'` renormalization so mixes cannot clip; `lfe` is described below:
 
 - **`nightmode`** *(default)*: Jellyfin NightmodeDialogue (Collier / Harrelson) — `+10.5 dB` center emphasis, LFE dropped (`FL<FC+0.30*FL+0.30*SL` / `BL`, `7.1` adds both `SL` and `BL` at `0.30`).
-- **`balanced`**: Dialogue-forward balanced mix — `+6 dB` center lift while keeping music & ambience fuller (`FL<FC+0.50*FL+0.40*SL` / `BL`, `7.1` uses `0.35` surrounds).
-- **`standard`**: Neutral ITU-R BS.775 / RFC 7845 stereo downmix (`FL<FL+0.707*FC+0.707*SL` / `BL`, `7.1` uses `0.50` surrounds).
+- **`balanced`**: Dialogue-forward balanced mix — `+6 dB` center lift while keeping music & ambience fuller (`FL<FC+0.50*FL+0.40*SL` / `BL`, `7.1` uses `0.35` surrounds; a `2.1` LFE is mixed at `0.20`).
+- **`standard`**: Neutral ITU-R BS.775 / RFC 7845 stereo downmix (`FL<FL+0.707*FC+0.707*SL` / `BL`, `7.1` uses `0.50` surrounds; a `2.1` LFE is mixed at `0.50`).
 - **`lfe`**: Cinematic full-range fold-down that **keeps the LFE**:
 
   ```text
@@ -75,7 +112,7 @@ Downmixing is enabled by default (skip globally with `--no-downmix` or per file 
   - The same matrix serves every named layout; channels a layout does not have are ignored. Channels outside the matrix (e.g. height channels of `5.1.2` / `7.1.4`) are dropped and listed in the log.
   - The LFE is first band-limited by a **zero-phase 120 Hz 4th-order Butterworth low-pass** (`firequalizer`, gain `1/sqrt(1+(f/120)^8)`, `multi=on`, `delay=0.04`, `fixed=on`, `zero_phase=on`): −3 dB at 120 Hz, ≈ −24 dB at 240 Hz; all other channels pass through unchanged.
   - The LFE is selected by FFmpeg channel ID (`eq(chid,3)`) for named layouts and by position (`eq(ch,3)`) for unnamed 6ch/8ch layouts, where FFmpeg reports no channel ID. Layouts without an LFE (`5.0`, `3.0`, `quad`, …) skip the filter entirely.
-  - `asetpts=PTS-STARTPTS` runs before the filter and `atrim=start=0` after it: the zero-phase FIR emits 40 ms of pre-ringing at negative timestamps, which `atrim` removes, so sync is sample-exact for delayed and non-delayed tracks (container delays are re-applied by `mkvmerge --sync`). The track only gains a 40 ms decay tail at its end.
+  - `asetpts=PTS-STARTPTS` runs before the filter and `atrim=start=0` after it: the zero-phase FIR emits 40 ms of pre-ringing at negative timestamps, which `atrim` removes, so sync is sample-exact for delayed and non-delayed tracks (container delays are re-applied by `mkvmerge --sync`). `amix=duration=first` against a muted copy of the input cuts the FIR tail, so the track length is unchanged.
   - With normalization on, `pan` uses `=` (no renormalization) in a float pipeline (`aformat=sample_fmts=fltp` first): the sum may exceed 0 dBFS, Pass 1 measures that true peak, and Pass 2's linear gain brings it under `--norm-tp`. With `--no-norm`, or when no gain can be applied (e.g. a silent track), it switches to `<` so the 24-bit FLAC pipe cannot clip. Pass 1 and Pass 2 always use the same matrix when a gain is applied.
 
 ### Opus VBR Bitrates (Quality-First)
@@ -279,7 +316,7 @@ av1an -i <vpy_script> -o <encoded_mkv> -n \
 
 `<calculated_workers>` and `--set-thread-affinity` scale with `--lp` after reserving the last 2 logical CPUs (`--reserve-threads`): ≤1080p defaults to `--lp 2`, `allowed // 2` workers, `--set-thread-affinity 2` (`15` workers on 32 threads); >1080p defaults to `--lp 4`, `allowed // 5` workers, `--set-thread-affinity 5` (`6` workers on 32 threads). Override with `--lp` / `--workers`.
 
-The VapourSynth script uses `ffms2.Source`, optional `std.CropAbs` when `--autocrop` is set, then `resize.Point` to `YUV420P10` with `matrix_in_s="709"` (SDR) or `"2020ncl"` (HDR).
+The VapourSynth script uses `ffms2.Source`, optional `std.CropAbs` when `--autocrop` is set, then `resize.Point` to `YUV420P10` with `matrix_in_s="709"` (SDR) or `"2020ncl"` (HDR) and `dither_type="error_diffusion"`.
 
 ### xav (SVT-AV1)
 Arguments used to start `xav` using the SVT-AV1 encoder (as used in `xav_automation.py`):
@@ -291,7 +328,7 @@ taskset -c 0-<last_allowed> xav -e svt-av1 \
   <intermediate_file> \
   <encoded_video_file>
 ```
-- `taskset -c`: Pins xav to every logical CPU except the last two (32 threads → `0-29`). Override with `--reserve-threads`. Skip pinning with `--no-taskset`. (`xav_automation.py` is Linux-only; on Windows, run under Arch Linux or WSL with Arch Linux such as `cachyos-wsl`.)
+- `taskset -c`: Pins xav to every logical CPU except the last two (32 threads → `0-29`). Override with `--reserve-threads`. The HandBrake / FFmpeg intermediate encoders are pinned the same way. Skip pinning with `--no-taskset`. (`xav_automation.py` is Linux-only; on Windows, run under Arch Linux or WSL with Arch Linux such as `cachyos-wsl`.)
 - Progress UI: By default, `xav` runs inside a PTY wrapper that keeps a single updating inline progress line and prints/logs `xav`'s `DONE` summary box without switching to the alternate screen. Pass `--xav-tui` to use `xav`'s native fullscreen alternate-screen TUI instead.
 - `--lp`: Defaults to `2` for ≤1080p and `4` for >1080p so SVT does not auto-size each encode to the whole CPU. Override with `--lp`.
 - `-w`: Scales with `--lp` (`allowed // 2` for `--lp 2`, `allowed // 5` for `--lp 4`; `1` for `--lp 0`). On a 32-thread CPU (`allowed = 30`): `15` workers for ≤1080p and `6` workers for >1080p. Override with `--workers`.

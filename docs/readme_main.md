@@ -12,9 +12,9 @@ For a quick summary, see the [main README](../README.md).
 | [`svt_opus_encoder.py`](../svt_opus_encoder.py) | [SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential/) via av1an | Auto SDR/HDR and 1080p/4K. Default CRF 30, tune SSIM. |
 | [`aom_opus_encoder.py`](../aom_opus_encoder.py) | [aom-psy101](https://gitlab.com/damian101/aom-psy101) via av1an | Same prep path as SVT. Efficiency-tuned `--tune=ssim --tune-content=psy`, default cq-level 25, two-pass, resolution-aware workers. |
 | [`cropdetect/cropdetect.py`](../cropdetect/cropdetect.py) | ffmpeg cropdetect | Safe crop for mixed AR (flashbacks, IMAX). Own [readme](../cropdetect/). |
-| [`tools/deint_degrain.py`](../tools/deint_degrain.py) | QTGMC / VIVTC + MDegrain2 | Single-pass 16-bit auto IVTC / QTGMC + MDegrain2 (no intermediate dither/encode). Dedicated [guide](readme_deint_degrain.md). |
-| [`tools/deinterlace.py`](../tools/deinterlace.py) | QTGMC / VIVTC (16-bit) | Standalone auto IVTC (`23.976p`) and 16-bit QTGMC (`very-slow` default) before `mdegrain.py` / `xav_automation.py`. Dedicated [guide](readme_deinterlace.md). |
-| [`tools/mdegrain.py`](../tools/mdegrain.py) | MDegrain2 (mvtools) | Standalone denoise before the xav queue. Default thsad 250, `--low` 150, `--high` 350. VFR and 4K/HDR. Own [readme](../tools/). |
+| [`tools/deint_degrain.py`](../tools/deint_degrain.py) | QTGMC / VIVTC + MDegrain2 | Single-pass 16-bit auto IVTC / QTGMC + MDegrain2 (no intermediate dither/encode), optional CPU BM3D / deband. Dedicated [guide](readme_deint_degrain.md). |
+| [`tools/deinterlace.py`](../tools/deinterlace.py) | QTGMC / VIVTC (16-bit) | Standalone auto IVTC (`23.976p`) and 16-bit QTGMC (`very-slow` default) before `mdegrain.py` / `xav_automation.py`, optional deband. Dedicated [guide](readme_deinterlace.md). |
+| [`tools/mdegrain.py`](../tools/mdegrain.py) | MDegrain2 (mvtools) | Standalone denoise before the xav queue. Default thsad 250, `--low` 150, `--high` 350, optional `--bm3d` / `--deband`. VFR and 4K/HDR. Own [readme](../tools/). |
 | [`tools/av1grain.py`](../tools/av1grain.py) | [grav1synth](https://github.com/rust-av/grav1synth) | Film grain on finished AV1 MKVs, no re-encode. Own [readme](../tools/). |
 | [`tools/nodownmix-apply.py`](../tools/nodownmix-apply.py) | Python stdlib | Batch-add or `--remove` `.nodownmix` tags before `.mkv` for per-file `--no-downmix` (supports `-n` dry-run, `-r` recursive). Own [readme](../tools/). |
 
@@ -78,6 +78,7 @@ See [GUIDE.md](GUIDE.md) for prerequisite packages and notes (`--clean` runs as 
 
 - `deint_degrain.py` and `deinterlace.py` need VapourSynth with `bestsource` (or `ffms2`), `mvtools`, `zsmooth`, `znedi3`, `eedi3m`, and `vivtc` (plus optional `misc`). `deint_degrain.py` runs deinterlace/IVTC and MDegrain2 in a single 16-bit graph (see [readme_deint_degrain.md](readme_deint_degrain.md) and [readme_deinterlace.md](readme_deinterlace.md)).
 - `mdegrain.py` needs VapourSynth with `ffms2`, `mvtools`, and `zsmooth`. No flag uses thsad 250. `--low` is 150, `--high` is 350, and `--thsad N` sets the strength. Combining those flags prints a warning and exits without encoding.
+- Optional, off by default: `--deband {low,medium,high}` (`deint_degrain.py`, `deinterlace.py`, `mdegrain.py`) and CPU `--bm3d` (`deint_degrain.py`, `mdegrain.py`). Both need `vszip` (`paru -S vapoursynth-plugin-vszip`), which is not needed otherwise. See the [tools README](../tools/README.md#deband-and-bm3d-optional).
 - `av1grain.py` needs [grav1synth](https://github.com/rust-av/grav1synth).
 - `nodownmix-apply.py` uses only Python's standard library to batch-tag or untag `.mkv` files with `.nodownmix` before encoding (or `--remove` afterwards).
 
@@ -86,19 +87,21 @@ The full list and `--check` commands are in the [tools README](../tools/).
 ## Common Flags
 
 - `--downmix [nightmode|balanced|standard|lfe]`: Stereo downmix profile (default `nightmode`; `lfe` = cinematic full-range fold-down that keeps the LFE through a zero-phase 120 Hz 4th-order Butterworth low-pass).
-- `--no-downmix`: Preserve surround layouts for the whole batch. Can also be enabled per file by ending a filename with `nodownmix` before `.mkv` (e.g. `Movie.2016-GROUP.nodownmix.mkv`, case-insensitive; the tag stays on the output file and the decision is logged in `conv_logs/`).
+- `--no-downmix`: Preserve surround for the whole batch (layouts Opus cannot represent are [remuxed untouched](parameters.md#surround-layouts-without-downmix)). Can also be enabled per file by ending a filename with `nodownmix` before `.mkv` (e.g. `Movie.2016-GROUP.nodownmix.mkv`, case-insensitive; the tag stays on the output file and the decision is logged in `conv_logs/`).
 - `--autocrop`: Auto-detect and crop black bars (av1an scripts; `xav_automation.py` uses xav's native autocrop).
 - `--crf` / `--preset` / `--tune` / `--grain`: Encoder overrides where supported (`svt_opus_encoder.py` and `xav_automation.py` default to `--grain -1` with `--fgs-seed -1`; pass `--grain 0` to disable).
-- `--norm-i` / `--norm-tp`: Loudness target and true-peak ceiling. `--norm-i` defaults per file: −23 LUFS with `--no-downmix` or a `nodownmix` tag, −18 LUFS for `nightmode`/`balanced`, −20 LUFS for `standard`/`lfe` (an explicit `--norm-i` always wins); `--norm-tp` defaults to −1.5 dBTP. The target is reached with one linear gain, or auto-lowered when peaks would exceed the ceiling (never compressed).
+- `--norm-i` / `--norm-tp`: Loudness target and true-peak ceiling. `--norm-i` defaults per file: −23 LUFS with `--no-downmix` or a `nodownmix` tag, −18 LUFS for `nightmode`/`balanced`, −20 LUFS for `standard`/`lfe` (an explicit `--norm-i` always wins); `--norm-tp` defaults to −1.5 dBTP. The target is reached with one linear gain, or auto-lowered when peaks would exceed the ceiling (no compression unless `--audio-drc` is set).
 - `--no-norm`: Skip loudness normalization completely (single-pass audio encode).
-- `--verify` / `--no-verify`: Post-encode Opus verification (default on): re-measures every encoded track and warns about clipping, true-peak overshoot, loudness drift, silent/corrupt output, and duration mismatches.
+- `--audio-drc {off,mild,moderate,strong}`: Compression plus peak limiter for mono/stereo output (default `off`; skipped on surround output).
+- `--audio-restore FILTERS`: Comma-separated `declick`, `declip`, `fft`, `nlmeans` (default none). See [optional DRC and restoration](parameters.md#optional-drc-and-restoration).
+- `--verify` / `--no-verify`: Post-encode Opus verification (default on): re-measures every encoded track and warns about clipping, true-peak overshoot, loudness drift, silent/corrupt output, and duration mismatches. Also checks the final MKV's audio track count, layouts, and relative A/V start times.
 - `--nofontsclean` / `-nfc`: Keep every attached font.
 - All three encoder scripts support `--workers` (SVT / aom / xav), `--reserve-threads`, and `--check`; `svt_opus_encoder.py` and `xav_automation.py` support `--lp`, `aom_opus_encoder.py` supports `--cpu-used`, `--tune-content`, and `--threads`, and `xav_automation.py` also supports `--buff`, `--no-taskset`, and `--xav-tui`.
 - `--check`: Report CPU/encoder plan, required tools, and optional `fonttools` without encoding (supported by all three encoder scripts).
 
 ## Audio & Resume Behavior
 
-- **Audio**: Stereo/mono AAC & Opus are remuxed untouched; `>2ch` AAC & Opus are remuxed when downmix is disabled, or downmixed to stereo Opus when downmix is enabled. All other codecs stream via a zero-temp-FLAC pipeline: Pass 1 `ebur128` measurement (I / true peak / LRA) → Pass 2 pure-linear `volume=` gain (target auto-lowered instead of compressing when peaks require) → 48 kHz `soxr` resample only for non-48 kHz sources → `opusenc` (~64 kbps per full-range channel, Lavf/Lavc tags stripped, RFC 7845 `OpusHead` Input Sample Rate restored) → post-encode verification (per-track `[Verify]` lines, a per-file verification summary in `conv_logs/`, an `Audio:` status line on the console, and a batch summary at the end of the run).
+- **Audio**: Stereo/mono AAC & Opus are remuxed untouched unless `--audio-drc` or `--audio-restore` is set; `>2ch` AAC & Opus are remuxed when downmix is disabled (unless restoration is set), or downmixed to stereo Opus when downmix is enabled. All other codecs stream via a zero-temp-FLAC pipeline (surround layouts Opus cannot represent are remuxed instead): optional restoration / downmix / DRC / 48 kHz `soxr` resample (non-48 kHz sources only) → Pass 1 `ebur128` measurement (I / true peak / LRA) → Pass 2 linear `volume=` gain (target auto-lowered when peaks require), plus a limiter only with DRC → `opusenc` (~64 kbps per full-range channel, Lavf/Lavc tags stripped, RFC 7845 `OpusHead` Input Sample Rate restored) → post-encode verification (per-track `[Verify]` lines, a per-file verification summary in `conv_logs/`, an `Audio:` status line on the console, and a batch summary at the end of the run).
 - **Output folders**: `completed/`, `original/`, `failed/`, `conv_logs/`.
 - **Resume**: Encodes resume from `.prep.mkv` / `temp-*.mkv` / `output-*.mkv` when present.
 

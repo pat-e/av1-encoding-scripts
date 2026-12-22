@@ -12,13 +12,34 @@ Five standalone helpers. `deint_degrain.py`, `deinterlace.py`, `mdegrain.py`, an
 
 All five start with `#!/usr/bin/env python3`. Copy them (or a symlink) onto your `PATH`, the same way as [`cropdetect.py`](../cropdetect/cropdetect.py). `--help` prints the full text and exits. `deint_degrain.py`, `deinterlace.py`, `mdegrain.py`, and `av1grain.py` also support `--check` to report missing tools without touching any MKV.
 
+## Deband and BM3D (optional)
+
+Both are off by default. Existing setups without `vszip` keep working unless you pass one of these flags.
+
+| Flag | Scripts | Description |
+| :--- | :--- | :--- |
+| `--deband {low,medium,high}` | `deint_degrain.py`, `deinterlace.py`, `mdegrain.py` | 16-bit/float deband after deinterlacing and denoising, before the final dither. No grain is added, so the CRF 0 intermediate stays clean for later `av1grain.py`. Honors TV/PC range; thresholds are halved for HDR (PQ/HLG). |
+| `--bm3d` | `deint_degrain.py`, `mdegrain.py` | CPU BM3D (basic + final) instead of MDegrain2. Much slower, especially above 1080p. |
+| `--bm3d-sigma F` | same | Luma sigma `0.5`–`25`, default `3`; chroma is half. Implies `--bm3d`. For HDR, try `1.5`–`2.0` if dark detail softens. |
+| `--bm3d-radius N` | same | Temporal radius `0`–`2`, default `1` (`0` is spatial only). Needs `--bm3d` or `--bm3d-sigma`. |
+
+`--bm3d` / `--bm3d-sigma` cannot be combined with `--low`, `--high`, `--thsad`, or `--no-degrain`. BM3D with `vszip` deband stays in float up to the single error-diffusion dither.
+
+Plugin: `vszip` (24.0.0 or later), API 4, so it loads on Arch's VapourSynth R81:
+
+```bash
+paru -S vapoursynth-plugin-vszip
+```
+
+On VapourSynth before R81, `neo_f3kdb` (`--deband`) and `bm3dcpu` (`--bm3d`) work as fallbacks. `--check` lists `vszip` as optional; add the flag (`mdegrain.py --check --deband low`) to check it is usable.
+
 ## `deint_degrain.py`
 
 Unified 16-bit VapourSynth prep for every MKV in the current folder: automatic deinterlacing / IVTC (Stage 1) followed directly by resolution-adaptive MDegrain2 denoising (Stage 2) inside **one single 16-bit VapourSynth graph**, outputting progressive CFR `yuv420p10le` ready for `xav_automation.py`. See [`docs/readme_deint_degrain.md`](../docs/readme_deint_degrain.md) for the full Arch Linux installation guide, pipeline details, and complete flag reference.
 
 - **Always runs in the optimal order:** deinterlace / IVTC first (on untouched raw fields in native chroma subsampling), then 16-bit MDegrain2 on clean progressive frames — eliminating the intermediate 10-bit dither, extra H.264/H.265 encode, and extra remux of running `deinterlace.py` + `mdegrain.py` separately.
 - **Handles every source in `--mode auto` (default):** NTSC 3:2 telecine (`ivtc` → `23.976p`), PAL 2:2 phase-shifted / progressive-in-interlaced (`fieldmatch` → `25p`/`30p`), true interlaced (`qtgmc` `very-slow` → `59.94p`/`50p` or `--single-rate`), and already-progressive sources (skips Stage 1, runs `mdegrain.py`'s packet-CFR / `HandBrakeCLI` VFR guard if needed, then MDegrain2).
-- **Same Arch plugins as `deinterlace.py`** (`bestsource`/`ffms2`, `mvtools`, `zsmooth`, `znedi3`, `eedi3m`, `vivtc`, optional `misc`, plus optional `HandBrakeCLI` for progressive VFR→CFR).
+- **Same Arch plugins as `deinterlace.py`** (`bestsource`/`ffms2`, `mvtools`, `zsmooth`, `znedi3`, `eedi3m`, `vivtc`, optional `misc`, plus optional `HandBrakeCLI` for progressive VFR→CFR). `--bm3d` / `--deband` add [`vszip`](#deband-and-bm3d-optional).
 
 ### Usage
 
@@ -33,6 +54,8 @@ deint_degrain.py --mode ivtc --thsad 200       # Force 23.976p IVTC + custom MDe
 deint_degrain.py --mode qtgmc --preset placebo --low
 deint_degrain.py --no-deinterlace --low        # Progressive-only MDegrain2
 deint_degrain.py --no-degrain                  # Deinterlace/IVTC only
+deint_degrain.py --low --deband low            # Lighter MDegrain2 + light deband
+deint_degrain.py --bm3d-sigma 2 --deband medium  # CPU BM3D + medium deband
 ```
 
 ## `deinterlace.py`
@@ -47,7 +70,7 @@ For each `*.mkv`:
    - **`ivtc`** (auto-picked for NTSC 3:2 soft/hard/mixed telecine): Lossless 16-bit field matching (`vivtc.VFM`) recovers original untouched progressive scanlines on clean frames, with a lazy 16-bit same-rate QTGMC fallback evaluated *only* on frames `VFM` still flags `_Combed == 1` (orphan fields, cadence breaks, 60i fades), followed by `vivtc.VDecimate` → true `23.976` (`24000/1001`) CFR progressive.
    - **`fieldmatch`** (auto-picked for PAL 2:2 phase-shifted progressive): Lossless `vivtc.VFM` + lazy 16-bit QTGMC fallback with no decimation (`25p`).
    - **`qtgmc`** (auto-picked for truly interlaced 480i/576i/1080i): Self-contained 16-bit QTGMC (`--preset very-slow` default: `EEDI3+NNEDI3`, 2-pass refined `SourceMatch=3`, `Lossless=2` scanline preservation, `TR2=2`, temporal-spatial clamped resharpening at `Sharpness=0.2`). Outputs double-rate progressive (`59.94p` / `50p`) by default, or single-rate (`29.97p` / `25p`) with `--single-rate`.
-4. Convert the now-progressive 16-bit clip to `yuv420p10le` (error-diffusion dither) and encode visually transparent CFR intermediates matching `mdegrain.py` (`libx264` 10-bit CRF 0 `veryfast` for ≤1080p SDR, `libx265` 10-bit CRF 0 `superfast` for >1080p or HDR) with exact SAR/DAR (`setsar` + `--display-dimensions`) and color/HDR10 metadata preserved.
+4. Convert the now-progressive 16-bit clip (after the optional [`--deband`](#deband-and-bm3d-optional)) to `yuv420p10le` (error-diffusion dither) and encode visually transparent CFR intermediates matching `mdegrain.py` (`libx264` 10-bit CRF 0 `veryfast` for ≤1080p SDR, `libx265` 10-bit CRF 0 `superfast` for >1080p or HDR) with exact SAR/DAR (`setsar` + `--display-dimensions`) and color/HDR10 metadata preserved.
 5. Remux with `mkvmerge` and verify frame count, duration, `ScanType=Progressive`, `yuv420p10le`, packet-CFR, tracks, and chapters.
 
 ### Presets (`--preset`)
@@ -101,7 +124,10 @@ deinterlace.py --mode ivtc                     # Force 29.97i -> 23.976p lossles
 deinterlace.py --mode qtgmc --preset placebo   # Force maximum-quality 59.94p / 50p QTGMC
 deinterlace.py --mode qtgmc --single-rate      # Force 29.97p / 25p QTGMC
 deinterlace.py --tff / --bff                   # Override field order
+deinterlace.py --deband low                    # Light deband on the progressive result
 ```
+
+Skipped (already progressive) files are not debanded; use `deint_degrain.py --no-degrain --deband` for those. If `mdegrain.py` runs next, deband there instead.
 
 ## `mdegrain.py`
 
@@ -110,7 +136,7 @@ Denoise every MKV in the current folder with 16-bit MDegrain2 (mvtools) and erro
 For each `*.mkv`:
 
 1. If packets are not CFR, or MediaInfo says VFR, convert to CFR with `HandBrakeCLI --cfr --rate` (`ffmpeg -fps_mode cfr` is the fallback), matching `xav_automation.py`. True CFR files skip this step and read the source directly.
-2. Promote to 16-bit 4:2:0 (`Spline36` for RGB/GRAY/4:2:2/4:4:4; lossless bit-shift for 8/10/12-bit 4:2:0), run resolution-adaptive MDegrain2 (`pel=2, blksize=8/4` for SD ≤576p; `pel=2, blksize=16/8` for 720p/1080p; `pel=1, blksize=32/16` for >1080p; `rfilter=4`, `truemotion=0`, plus a 2-pass `RemoveGrain(mode=12)` search prefilter for `thsad >= 350` or >1080p), then error-diffusion dither to `yuv420p10le`. Output is always 10-bit `yuv420p10le` (never 12-bit/16-bit/4:2:2/4:4:4/RGB). Default luma strength is `thsad` 250 (`--low` is 150, `--high` is 350, or `--thsad N`); chroma strength `thsadc` is half of `thsad`.
+2. Promote to 16-bit 4:2:0 (`Spline36` for RGB/GRAY/4:2:2/4:4:4; lossless bit-shift for 8/10/12-bit 4:2:0), run resolution-adaptive MDegrain2 (`pel=2, blksize=8/4` for SD ≤576p; `pel=2, blksize=16/8` for 720p/1080p; `pel=1, blksize=32/16` for >1080p; `rfilter=4`, `truemotion=0`, plus a 2-pass `RemoveGrain(mode=12)` search prefilter for `thsad >= 350` or >1080p), then error-diffusion dither to `yuv420p10le`. `--bm3d` replaces MDegrain2 and `--deband` runs after the denoise, both before that dither ([optional flags](#deband-and-bm3d-optional)). Output is always 10-bit `yuv420p10le` (never 12-bit/16-bit/4:2:2/4:4:4/RGB). Default luma strength is `thsad` 250 (`--low` is 150, `--high` is 350, or `--thsad N`); chroma strength `thsadc` is half of `thsad`.
 3. Encode to visually transparent `yuv420p10le` (normal GOP, no `-tune fastdecode` bloat). See the table below.
 4. mkvmerge: the new video first, then audio, subtitles, chapters, and attachments from the source.
 5. Check frame count, duration, pixel format, CFR, tracks, and chapters.
@@ -142,6 +168,8 @@ Python package `vapoursynth`, plus three plugins:
 | `mv` | `vapoursynth-plugin-mvtools` |
 | `zsmooth` | `vapoursynth-plugin-zsmooth-bin` |
 
+`--deband` and `--bm3d` also need [`vszip`](#deband-and-bm3d-optional). With `--bm3d`, `mvtools` and `zsmooth` are not needed.
+
 On Arch, `ffms2` and `vapoursynth-plugin-mvtools` are repo packages. `vapoursynth-plugin-zsmooth-bin` is AUR. `ffms2` is installed under `/usr/lib/vapoursynth`, which VapourSynth does not scan unless this is set:
 
 ```bash
@@ -158,6 +186,8 @@ mdegrain.py
 mdegrain.py --low
 mdegrain.py --high
 mdegrain.py --thsad 200
+mdegrain.py --deband low                     # default denoise + light deband
+mdegrain.py --bm3d-sigma 2 --deband medium   # CPU BM3D + medium deband
 mdegrain.py --reserve-threads 4
 ```
 

@@ -2,7 +2,7 @@
 
 Unified 16-bit VapourSynth prep tool ([`tools/deint_degrain.py`](../tools/deint_degrain.py)) that combines automatic deinterlacing / inverse telecine (IVTC) and resolution-adaptive MDegrain2 denoising in **one single 16-bit pass**, outputting progressive CFR `yuv420p10le` ready for [`xav_automation.py`](../xav_automation.py).
 
-Drop your `.mkv` files into a folder, `cd` into it, and run `deint_degrain.py`. It processes one file at a time and organizes outputs into `completed/`, `original/`, `skipped/` (created only when a file is already progressive *and* `--no-degrain` is set), `failed/`, and `conv_logs/`.
+Drop your `.mkv` files into a folder, `cd` into it, and run `deint_degrain.py`. It processes one file at a time and organizes outputs into `completed/`, `original/`, `skipped/` (created only when a file is already progressive *and* `--no-degrain` is set without `--deband`), `failed/`, and `conv_logs/`.
 
 ---
 
@@ -40,8 +40,11 @@ For each `*.mkv` in the current folder:
    - Resolution-adaptive `mvtools` MDegrain2 (`pel=2, blksize=8/4` for SD ≤576p; `pel=2, blksize=16/8` for 720p/1080p; `pel=1, blksize=32/16` for >1080p; `rfilter=4`, `truemotion=0`, plus a 2-pass `zsmooth.RemoveGrain(mode=12)` search prefilter for `thsad >= 350` or >1080p).
    - Default `thsad=250` (`--low` 150, `--high` 350, `--thsad N`, or `--no-degrain` to skip Stage 2); chroma `thsadc` is always `thsad // 2`.
 
+   - With `--bm3d`, two-stage CPU BM3D (float32) replaces MDegrain2.
+
 4. **Single dither, transparent encode, remux, and verification:**
-   - Performs one error-diffusion dither from 16-bit to `yuv420p10le` and encodes one visually transparent CFR intermediate matching [`mdegrain.py`](../tools/mdegrain.py) and [`deinterlace.py`](../tools/deinterlace.py):
+   - Optional `--deband` runs first, on the progressive frames only.
+   - Performs one error-diffusion dither from 16-bit (or float32) to `yuv420p10le` and encodes one visually transparent CFR intermediate matching [`mdegrain.py`](../tools/mdegrain.py) and [`deinterlace.py`](../tools/deinterlace.py):
      - ≤1080p SDR → `libx264` 10-bit CRF 0 `veryfast` `yuv420p10le` (falls back to `libx265` if `libx264` lacks 10-bit).
      - >1080p or HDR → `libx265` 10-bit CRF 0 `superfast` `yuv420p10le`.
    - Preserves anamorphic `SAR`/`DAR` (`setsar` + `--display-dimensions`), color / chroma siting / HDR10 static metadata, audio, subtitles, chapters, and attachments via `mkvmerge`.
@@ -98,6 +101,15 @@ Log out and back in (or run `source /etc/profile.d/vapoursynth-plugins.sh` in yo
 deint_degrain.py --check
 ```
 
+### 5. Optional: `vszip` for `--deband` / `--bm3d`
+
+```bash
+paru -S vapoursynth-plugin-vszip
+deint_degrain.py --check --deband low
+```
+
+Only needed for those two flags. `vszip` is API 4 and loads on Arch's VapourSynth R81; `neo_f3kdb` (`--deband`) and `bm3dcpu` (`--bm3d`) are fallbacks for VapourSynth before R81. With `--bm3d` or `--no-degrain` plus `--mode off`, `mvtools` and `zsmooth` are not needed.
+
 ---
 
 ## Parameters & Options
@@ -118,7 +130,7 @@ deint_degrain.py --check
 
 ### Stage 2 — 16-bit MDegrain2
 
-Use at most one of `--low`, `--high`, `--thsad`, or `--no-degrain` (combining them prints a warning and exits without encoding):
+Use at most one of `--low`, `--high`, `--thsad`, `--bm3d`/`--bm3d-sigma`, or `--no-degrain` (combining them prints a warning and exits without encoding):
 
 | Flag | `thsad` / `thsadc` | Description |
 | :--- | :---: | :--- |
@@ -126,7 +138,16 @@ Use at most one of `--low`, `--high`, `--thsad`, or `--no-degrain` (combining th
 | `--low` | `150` / `75` | Lighter denoise; keeps more fine grain/detail (great on clean sources or on top of QTGMC). |
 | `--high` | `350` / `175` | Stronger denoise (automatically enables 2-pass `RemoveGrain(mode=12)` search prefilter). |
 | `--thsad N` | `N` / `N // 2` | Custom MDegrain2 luma strength (`0` behaves like `--no-degrain`). |
-| `--no-degrain` | off | Skip Stage 2 (behaves like `deinterlace.py`; already-progressive files move to `skipped/`). |
+| `--no-degrain` | off | Skip Stage 2 (behaves like `deinterlace.py`; without `--deband`, already-progressive files move to `skipped/`). |
+| `--bm3d` | off | CPU BM3D instead of MDegrain2 (much slower; needs `vszip`). |
+| `--bm3d-sigma F` | `3` | BM3D luma sigma `0.5`–`25`, chroma half. Implies `--bm3d`. For HDR, try `1.5`–`2.0` if dark detail softens. |
+| `--bm3d-radius N` | `1` | BM3D temporal radius `0`–`2` (`0` is spatial only). Needs `--bm3d` or `--bm3d-sigma`. |
+
+### Stage 3 — Deband (optional)
+
+| Flag | Values / Default | Description |
+| :--- | :--- | :--- |
+| `--deband` | `low`, `medium`, `high` (default off) | 16-bit/float deband after denoising, before the final dither. No grain added; honors TV/PC range; thresholds halved for HDR. Needs `vszip`. |
 
 ### General / Diagnostics
 
@@ -178,6 +199,12 @@ deint_degrain.py --no-deinterlace --low
 
 # Deinterlace / IVTC only (skip Stage 2 MDegrain2)
 deint_degrain.py --no-degrain
+
+# Lighter MDegrain2 + light deband
+deint_degrain.py --low --deband low
+
+# CPU BM3D (sigma 2) + medium deband
+deint_degrain.py --bm3d-sigma 2 --deband medium
 ```
 
 ### Recommended Pipeline Order
