@@ -1929,7 +1929,6 @@ def vszip_setup_lines(loaded):
     lines = [f"{namespace} provides --deband and --bm3d. Install it on Arch Linux (AUR):", f"  paru -S {package}"]
     if loaded and namespace in loaded:
         lines.insert(0, f"{namespace} is loaded, but this version lacks a needed filter. Update it to 24.0.0 or later.")
-    lines.append("With a pip-installed VapourSynth: pip install vapoursynth-vszip")
     lines.append("Arch ships VapourSynth R81, which only loads API 4 plugins. vszip is API 4.")
     lines.append("neo_f3kdb (--deband) and bm3dcpu (--bm3d) also work, but are API 3: VapourSynth before R81 only.")
     return lines
