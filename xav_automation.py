@@ -24,18 +24,15 @@
 # By default xav runs inside a PTY wrapper that keeps a single updating inline
 # progress line plus xav's DONE summary box so terminal scrollback is never cleared
 # (pass --xav-tui to use xav's native alternate-screen fullscreen TUI instead).
-# Audio: Stereo/mono AAC & Opus remuxed untouched; >2ch AAC & Opus remuxed when downmix is disabled,
-# or downmixed to stereo Opus when downmix is enabled. All other codecs are encoded to Opus via a
-# zero-temp-FLAC streaming pipeline (ffmpeg -> opusenc -> mkvmerge): layout-aware stereo downmix
-# (--downmix [nightmode|balanced|standard|lfe], default nightmode; skip globally with --no-downmix
-# or per file with a *nodownmix.mkv tag, kept on output; 'lfe' = cinematic full-range fold-down
-# that keeps the LFE through a zero-phase 120 Hz 4th-order Butterworth low-pass, mixed at 0.8)
-# → two-pass EBU R128 normalization: Pass 1 measures I/TP/LRA with ffmpeg's ebur128 meter (mono as
-# dual-mono); Pass 2 applies one pure linear volume= gain (no compression, no limiting, LRA
-# untouched) and auto-lowers the target when reaching it would push the true peak above -1.5 dBTP.
+# Audio: AAC/Opus remux by default unless downmix or filtering is requested.
+# With --no-downmix (or a *nodownmix.mkv tag), remux layouts that Opus cannot represent.
+# Opus processing: optional --audio-restore → stereo downmix (nightmode by default)
+# or surround channel mapping → optional mono/stereo --audio-drc → 48 kHz resampling.
+# Pass 1 measures EBU R128 I/TP/LRA (mono as dual-mono). Pass 2 applies linear gain,
+# lowering the target as needed for -1.5 dBTP. Only --audio-drc enables a limiter.
 # Default I: -23 LUFS without downmix (--no-downmix / nodownmix tag), -18 for nightmode/balanced,
 # -20 for standard/lfe (--norm-i overrides, --no-norm skips)
-# → 48 kHz soxr resample only for non-48 kHz sources → 24-bit FLAC pipe → opusenc (~64 kbps per
+# → 24-bit FLAC pipe → opusenc (~64 kbps per
 # full-range channel, Lavf/Lavc tags stripped, RFC 7845 OpusHead Input Sample Rate restored)
 # → post-encode verification (default on, --no-verify to skip): every encoded Opus track is
 # re-measured (ebur128 I/TP/LRA + duration) with clipping, true-peak overshoot, loudness-drift,
@@ -124,9 +121,8 @@ TUNE_NAMES = {
 }
 
 # Loudness normalization, downmix profiles, and Opus VBR encoding constants
-# Two-pass EBU R128 normalization. Pass 2 applies pure linear gain only, so a target
-# is reached only when the source's peak-to-loudness ratio leaves room under the
-# true-peak ceiling; otherwise the target is auto-lowered (dynamics are never compressed).
+# Two-pass EBU R128 normalization lowers the target when the measured peaks
+# leave insufficient headroom for linear gain. DRC is a separate opt-in stage.
 DEFAULT_NORM_I = -23.0  # No downmix (--no-downmix / *nodownmix.mkv): EBU R128 programme loudness
 DEFAULT_NORM_I_BY_DOWNMIX = {
     # Dialogue-forward stereo for TV / laptop / late-night listening: surrounds
@@ -161,6 +157,18 @@ LFE_LOWPASS_DELAY_SEC = 0.04  # Half FIR length; firequalizer emits this much pr
 
 DOWNMIX_MODES = ("nightmode", "balanced", "standard", "lfe")
 DEFAULT_DOWNMIX_MODE = "nightmode"
+AUDIO_DRC_PRESETS = {
+    # threshold, ratio, attack (ms), release (ms)
+    "mild": ("0.177", "1.5", 20, 250),
+    "moderate": ("0.125", "2.5", 15, 220),
+    "strong": ("0.063", "4.0", 10, 200),
+}
+AUDIO_RESTORE_FILTERS = {
+    "declick": "adeclick",
+    "declip": "adeclip",
+    "fft": "afftdn=noise_reduction=10:noise_floor=-50",
+    "nlmeans": "anlmdn=strength=0.00001:patch=0.002:research=0.006",
+}
 
 # FFmpeg standard channel layouts (`ffmpeg -layouts`) -> channel names in order.
 _NAMED_LAYOUT_CHANNELS = {
@@ -197,6 +205,8 @@ _NAMED_LAYOUT_CHANNELS = {
         ("5.1.2", "FL+FR+FC+LFE+SL+SR+TFL+TFR"),
         ("5.1.2(back)", "FL+FR+FC+LFE+BL+BR+TFL+TFR"),
         ("octagonal", "FL+FR+FC+BL+BR+BC+SL+SR"),
+        ("hexadecagonal", "FL+FR+FC+BL+BR+BC+SL+SR+TFL+TFC+TFR+TBL+TBC+TBR+WL+WR"),
+        ("22.2", "FL+FR+FC+LFE+BL+BR+FLC+FRC+BC+SL+SR+TC+TFL+TFC+TFR+TBL+TBC+TBR+LFE2+TSL+TSR+BFC+BFL+BFR"),
         ("cube", "FL+FR+BL+BR+TFL+TFR+TBL+TBR"),
         ("5.1.4", "FL+FR+FC+LFE+SL+SR+TFL+TFR+TBL+TBR"),
         ("5.1.6", "FL+FR+FC+LFE+SL+SR+TC+TFL+TFC+TFR+TBL+TBR"),
@@ -212,7 +222,7 @@ _KNOWN_CHANNEL_NAMES = frozenset(
     "FL FR FC LFE BL BR FLC FRC BC SL SR TC TFL TFC TFR TBL TBC TBR DL DR WL WR "
     "SDL SDR LFE2 TSL TSR BFC BFL BFR SSL SSR TTL TTR BIL BIR".split()
 )
-# Channels mixed by the 'lfe' universal fold-down matrix (anything else is dropped).
+# Horizontal speakers supported by the fold-down matrices, including optional LFE.
 _LFE_MATRIX_CHANNELS = frozenset({"FL", "FR", "FC", "LFE", "FLC", "FRC", "SL", "SR", "BL", "BR", "BC"})
 
 # Quality-first Opus VBR bitrates (kbps): ~64 kbps per full-range channel
@@ -438,6 +448,48 @@ def _ffmpeg_has_soxr():
         return False
 
 
+def _load_ffmpeg_layouts():
+    """Use the installed FFmpeg speaker definitions (5.1.2/5.1.4 vary by version)."""
+    try:
+        listing = run_cmd(["ffmpeg", "-hide_banner", "-layouts"], capture_output=True)
+    except (OSError, subprocess.CalledProcessError):
+        return  # Keep the built-in layout table.
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and "+" in fields[1]:
+            names = tuple(fields[1].split("+"))
+            if _KNOWN_CHANNEL_NAMES.issuperset(names):
+                _NAMED_LAYOUT_CHANNELS[fields[0].lower()] = names
+
+
+def parse_audio_restore(value):
+    tokens = {token.strip().lower() for token in value.split(",")}
+    if tokens - AUDIO_RESTORE_FILTERS.keys():
+        raise argparse.ArgumentTypeError("choose a comma-separated list from declick,declip,fft,nlmeans")
+    return tuple(name for name in AUDIO_RESTORE_FILTERS if name in tokens)
+
+
+def check_audio_filters(report_only, audio_drc, audio_restore):
+    required = {"acompressor", "alimiter"} if audio_drc != "off" else set()
+    required.update(AUDIO_RESTORE_FILTERS[token].split("=")[0] for token in audio_restore)
+    if not (report_only or required):
+        return []
+    try:
+        listing = run_cmd(["ffmpeg", "-hide_banner", "-filters"], capture_output=True)
+        available = {fields[1] for line in listing.splitlines()
+                     if len(fields := line.split()) >= 3 and "->" in fields[2]}
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"Could not list FFmpeg filters ({exc}).", file=sys.stderr)
+        available = set()
+    if report_only:
+        for name in ("acompressor", "alimiter", "adeclick", "adeclip", "afftdn", "anlmdn", "channelmap"):
+            print(f"  {'OK' if name in available else 'MISSING':7} ffmpeg filter {name}")
+    missing = sorted(required - available)
+    if missing and not report_only:
+        sys.exit(f"Missing requested FFmpeg audio filters: {', '.join(missing)}")
+    return missing
+
+
 def _clean_console_lines(raw_text):
     """Split subprocess output into clean lines, dropping overwritten \\r spinner updates."""
     lines = []
@@ -566,11 +618,15 @@ def resolve_xav_grain(grain_override=None, xav_caps=None):
     return effective_grain, use_fgs_seed, warnings
 
 
-def check_tools(report_only=False, xav_caps=None):
+def check_tools(report_only=False, xav_caps=None, audio_drc="off", audio_restore=()):
     """PATH tools are required. fonttools is optional: missing means skip font cleanup."""
     tools = required_tools()
     missing = [tool for tool in tools if shutil.which(tool) is None]
     has_fonttools = fonttools_available()
+    if "ffmpeg" not in missing:
+        _load_ffmpeg_layouts()
+        missing_filters = check_audio_filters(report_only, audio_drc, audio_restore)
+        missing.extend(f"ffmpeg filter {name}" for name in missing_filters)
     has_soxr = _ffmpeg_has_soxr() if "ffmpeg" not in missing else False
     if xav_caps is None and "xav" not in missing:
         xav_caps = _probe_xav_grain_capabilities()
@@ -1603,7 +1659,7 @@ def prep_is_handbrake_reencode(path):
         return False
 
 
-def run_handbrake_intermediate(source_file, output_file, track, target_fps):
+def run_handbrake_intermediate(source_file, output_file, track, target_fps, cpu_list=None):
     """Video-only CFR intermediate. All-intra for 1080p SDR; VFR 4K/HDR uses HEVC."""
     _ffmpeg_args, encoder, label, encopts = intermediate_encoder(track)
     print(f"    - HandBrakeCLI intermediate: encoder={encoder} ({label}), CFR {target_fps}")
@@ -1626,12 +1682,14 @@ def run_handbrake_intermediate(source_file, output_file, track, target_fps):
         "--crop-mode", "none",
         "--no-markers",
     ]
+    if cpu_list:
+        handbrake_args = ["taskset", "-c", cpu_list] + handbrake_args
     print(f"    - Running HandBrakeCLI: {' '.join(handbrake_args)}")
     run_cmd(handbrake_args)
     return file_is_usable(output_file)
 
 
-def create_ffmpeg_intermediate(source_file, output_file, track):
+def create_ffmpeg_intermediate(source_file, output_file, track, cpu_list=None):
     """Video-only all-intra CFR for xav. Strip metadata/chapters/titles. Force constant timestamps."""
     video_args, _hb, label, _encopts = intermediate_encoder(track)
     fps = video_fps(track, source_file)
@@ -1655,12 +1713,14 @@ def create_ffmpeg_intermediate(source_file, output_file, track):
         "-metadata:s:v:0", "title=",
         str(output_file),
     ]
+    if cpu_list:
+        ffmpeg_args = ["taskset", "-c", cpu_list] + ffmpeg_args
     print(f"    - Running ffmpeg: {' '.join(ffmpeg_args)}")
     run_ffmpeg_logged(ffmpeg_args)
     return file_is_usable(output_file)
 
 
-def prepare_xav_input(file_path, is_vfr, target_cfr_fps, track):
+def prepare_xav_input(file_path, is_vfr, target_cfr_fps, track, cpu_list=None):
     """Remux if packet-CFR + xav-compatible pixels. Else HandBrake (CFR + 4:2:0 8/10-bit)."""
     prep_file = Path(f"{file_path.stem}{PREP_SUFFIX}")
     temps = [prep_file]
@@ -1710,14 +1770,14 @@ def prepare_xav_input(file_path, is_vfr, target_cfr_fps, track):
 
     fps = handbrake_rate(track, file_path, target_cfr_fps if is_vfr else None)
     if fps:
-        if run_handbrake_intermediate(file_path, prep_file, track, fps):
+        if run_handbrake_intermediate(file_path, prep_file, track, fps, cpu_list):
             strip_prep_tags(prep_file)
             return prep_file, temps
         print("    - Warning: HandBrakeCLI produced an empty file. Falling back to ffmpeg.")
     else:
         print("    - Warning: could not determine FPS for HandBrake. Falling back to ffmpeg.")
 
-    if create_ffmpeg_intermediate(file_path, prep_file, track):
+    if create_ffmpeg_intermediate(file_path, prep_file, track, cpu_list):
         strip_prep_tags(prep_file)
         return prep_file, temps
     print("    - Warning: ffmpeg intermediate failed. Sending source to xav as-is.")
@@ -2018,7 +2078,7 @@ def get_opus_bitrate_kbps(channels):
     return max(64, min(channels * 64, 512))
 
 
-def layout_channel_names(channel_layout):
+def layout_channel_names(channel_layout, channels=None):
     """Resolve an ffprobe channel_layout string to its ordered channel names.
 
     Handles FFmpeg's named layouts ('5.1(side)', '7.1', ...) and explicit channel
@@ -2028,13 +2088,39 @@ def layout_channel_names(channel_layout):
     raw = (channel_layout or "").strip()
     named = _NAMED_LAYOUT_CHANNELS.get(raw.lower())
     if named is not None:
-        return named
+        return named if channels is None or len(named) == channels else None
     m = re.fullmatch(r"(?:\d+\s+channels\s*\(\s*)?([A-Za-z0-9]+(?:\+[A-Za-z0-9]+)+)\s*\)?", raw)
     if m:
         names = tuple(token.upper() for token in m.group(1).split("+"))
-        if all(name in _KNOWN_CHANNEL_NAMES for name in names):
+        if (channels is None or len(names) == channels) and all(name in _KNOWN_CHANNEL_NAMES for name in names):
             return names
     return None
+
+
+def plan_opus_surround_layout(channel_layout, channels):
+    """Return (action, output layout, filter) for the FLAC -> Opus family 1 path."""
+    canonical = {3: "3.0", 4: "quad", 5: "5.0", 6: "5.1", 7: "6.1", 8: "7.1"}.get(channels)
+    names = layout_channel_names(channel_layout)
+    if not canonical or (names and len(names) != channels):
+        return "remux", channel_layout, None
+    if not names:
+        return "unknown", channel_layout, None
+    target = _NAMED_LAYOUT_CHANNELS[canonical]
+    if names == target:
+        return "native", canonical, None
+
+    # Only a single surround pair can be relabeled. In 6.1(back) BC must
+    # move ahead of BL/BR to occupy the BC slot of the canonical 6.1 mask.
+    alternate = {4: "quad(side)", 5: "5.0(side)", 6: "5.1(side)", 7: "6.1(back)"}.get(channels)
+    if set(names) == set(target):
+        order = target
+    elif alternate and set(names) == set(_NAMED_LAYOUT_CHANNELS[alternate]):
+        aliases = {"SL": "BL", "SR": "BR"} if channels == 7 else {"BL": "SL", "BR": "SR"}
+        order = tuple(aliases.get(name, name) for name in target)
+    else:
+        return "remux", channel_layout, None
+    mapping = "|".join(str(names.index(name)) for name in order)
+    return "channelmap", canonical, f"channelmap={mapping}:{canonical}"
 
 
 def _lfe_lowpass_chain(channel_selector):
@@ -2046,16 +2132,19 @@ def _lfe_lowpass_chain(channel_selector):
       pre-ringing (+40 ms A/V offset in the FLAC pipe) and a track starting at a
       negative PTS would lose real audio. Container delays are re-applied by
       mkvmerge --sync, so rebasing does not move the track.
+    - The muted first amix input limits the filtered branch to the exact input
+      length, discarding the matching FIR tail without needing container metadata.
     - channel_selector is 'eq(chid,3)' (AV_CHAN_LOW_FREQUENCY) for named layouts
       or 'eq(ch,3)' (positional) for unnamed layouts, whose chid is AV_CHAN_NONE.
     - Non-LFE channels get a unity-gain (pure delay) FIR, so they pass unchanged.
     """
     gain = f"1/sqrt(1+(f/{LFE_LOWPASS_HZ})^8)"
     return (
-        "asetpts=PTS-STARTPTS,"
-        f"firequalizer=gain='if({channel_selector},{gain},1)'"
+        "asetpts=PTS-STARTPTS,asplit[duration][signal];"
+        f"[signal]firequalizer=gain='if({channel_selector},{gain},1)'"
         f":scale=linlin:multi=on:delay={LFE_LOWPASS_DELAY_SEC}:fixed=on:zero_phase=on,"
-        "atrim=start=0"
+        "atrim=start=0[filtered];"
+        "[duration][filtered]amix=duration=first:weights='0 1':normalize=0"
     )
 
 
@@ -2074,7 +2163,7 @@ def _build_lfe_downmix_filter(channels, channel_layout, float_headroom):
     # Float pipeline: pan in an integer sample format would clip/renormalize in int math.
     chain = ["aformat=sample_fmts=fltp"]
 
-    names = layout_channel_names(channel_layout)
+    names = layout_channel_names(channel_layout, channels)
     if names is not None:
         if "LFE" in names:
             chain.append(_lfe_lowpass_chain("eq(chid,3)"))
@@ -2109,144 +2198,59 @@ def _build_lfe_downmix_filter(channels, channel_layout, float_headroom):
     return "aresample=ochl=stereo"
 
 
-def lfe_downmix_unmixed_channels(channel_layout):
-    """Channels of a named layout that the 'lfe' matrix does not fold down (e.g. heights)."""
-    names = layout_channel_names(channel_layout) or ()
-    return [name for name in names if name not in _LFE_MATRIX_CHANNELS]
+def downmix_unmixed_channels(names, mode):
+    """Report omitted speakers, including LFE except in full-range or 2.1 mixes."""
+    keep_lfe = mode == "lfe" or (mode != "nightmode" and set(names) == {"FL", "FR", "LFE"})
+    return [name for name in names if name not in _LFE_MATRIX_CHANNELS or (name == "LFE" and not keep_lfe)]
 
 
 def build_downmix_filter(channels, channel_layout, mode, float_headroom=False):
-    """Build a layout-aware stereo downmix filter.
-
-    The nightmode/balanced/standard profiles use pan '<' renormalization (cannot
-    clip). The 'lfe' profile uses '=' when float_headroom is set (a measured
-    linear gain follows in Pass 2) and '<' otherwise; see _build_lfe_downmix_filter.
-    Pass 1 and Pass 2 therefore always measure/encode the identical pan matrix.
-
-    Uses ffprobe's channel_layout so '5.1' (BL/BR) and '5.1(side)' (SL/SR) both map
-    their surround channels properly instead of silently dropping BL/BR to zero.
-    """
+    """Build a renormalized stereo pan from horizontal speakers present on each side."""
     if mode == "lfe":
         return _build_lfe_downmix_filter(channels, channel_layout, float_headroom)
 
-    layout = (channel_layout or "").strip().lower()
+    names = layout_channel_names(channel_layout, channels)
+    positional = names is None
+    if positional:
+        assumed = {5: "5.0", 6: "5.1", 8: "7.1"}.get(channels)
+        if not assumed:
+            return "aresample=ochl=stereo"
+        names = _NAMED_LAYOUT_CHANNELS[assumed]
 
-    if mode == "nightmode":
-        # Jellyfin NightmodeDialogue (Collier / Harrelson): +10.5 dB center emphasis, no LFE rumble
-        c_fl, c_sl, c_71_s, c_bc, c_quad = "0.30", "0.30", "0.30", "0.212", "0.50"
-        if layout in ("5.1(side)", "5.0(side)"):
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_sl}*SL|FR<FC+{c_fl}*FR+{c_sl}*SR"
-        if layout in ("5.1", "5.1(back)", "5.0", "5.0(back)"):
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_sl}*BL|FR<FC+{c_fl}*FR+{c_sl}*BR"
-        if layout == "7.1":
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_71_s}*SL+{c_71_s}*BL|FR<FC+{c_fl}*FR+{c_71_s}*SR+{c_71_s}*BR"
-        if layout == "7.1(wide)":
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_71_s}*BL+{c_71_s}*FLC|FR<FC+{c_fl}*FR+{c_71_s}*BR+{c_71_s}*FRC"
-        if layout == "7.1(wide-side)":
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_71_s}*SL+{c_71_s}*FLC|FR<FC+{c_fl}*FR+{c_71_s}*SR+{c_71_s}*FRC"
-        if layout == "6.1":
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_sl}*SL+{c_bc}*BC|FR<FC+{c_fl}*FR+{c_sl}*SR+{c_bc}*BC"
-        if layout == "6.1(back)":
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_sl}*BL+{c_bc}*BC|FR<FC+{c_fl}*FR+{c_sl}*BR+{c_bc}*BC"
-        if layout == "6.1(front)":
-            return f"pan=stereo|FL<FLC+{c_fl}*FL+{c_sl}*SL|FR<FRC+{c_fl}*FR+{c_sl}*SR"
-        if layout in ("4.0", "4.1"):
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_bc}*BC|FR<FC+{c_fl}*FR+{c_bc}*BC"
-        if layout == "quad":
-            return f"pan=stereo|FL<FL+{c_quad}*BL|FR<FR+{c_quad}*BR"
-        if layout == "quad(side)":
-            return f"pan=stereo|FL<FL+{c_quad}*SL|FR<FR+{c_quad}*SR"
-        if layout in ("3.0", "3.1"):
-            return f"pan=stereo|FL<FC+{c_fl}*FL|FR<FC+{c_fl}*FR"
-        if layout == "3.0(back)":
-            return f"pan=stereo|FL<FL+{c_bc}*BC|FR<FR+{c_bc}*BC"
-        if layout == "2.1":
-            return "pan=stereo|FL<FL|FR<FR"
-        # Positional fallbacks when channel_layout is omitted in container metadata
-        if channels == 8:
-            return f"pan=stereo|c0<c2+{c_fl}*c0+{c_71_s}*c4+{c_71_s}*c6|c1<c2+{c_fl}*c1+{c_71_s}*c5+{c_71_s}*c7"
-        if channels == 6:
-            return f"pan=stereo|c0<c2+{c_fl}*c0+{c_sl}*c4|c1<c2+{c_fl}*c1+{c_sl}*c5"
-        if channels == 5:
-            return f"pan=stereo|c0<c2+{c_fl}*c0+{c_sl}*c3|c1<c2+{c_fl}*c1+{c_sl}*c4"
+    # Front, single surround, paired surrounds, back center, quad surround, 2.1 LFE.
+    front, single, paired, back_center, quad, bass = {
+        "nightmode": ("0.30", "0.30", "0.30", "0.212", "0.50", None),
+        "balanced":  ("0.50", "0.40", "0.35", "0.28", "0.707", "0.20"),
+        "standard":  (None, "0.707", "0.50", "0.50", "0.707", "0.50"),
+    }[mode]
 
-    elif mode == "balanced":
-        # Dialogue-forward balanced mix: +6 dB center lift while preserving music & ambience
-        c_fl, c_sl, c_71_s, c_bc, c_quad = "0.50", "0.40", "0.35", "0.28", "0.707"
-        if layout in ("5.1(side)", "5.0(side)"):
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_sl}*SL|FR<FC+{c_fl}*FR+{c_sl}*SR"
-        if layout in ("5.1", "5.1(back)", "5.0", "5.0(back)"):
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_sl}*BL|FR<FC+{c_fl}*FR+{c_sl}*BR"
-        if layout == "7.1":
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_71_s}*SL+{c_71_s}*BL|FR<FC+{c_fl}*FR+{c_71_s}*SR+{c_71_s}*BR"
-        if layout == "7.1(wide)":
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_71_s}*BL+{c_71_s}*FLC|FR<FC+{c_fl}*FR+{c_71_s}*BR+{c_71_s}*FRC"
-        if layout == "7.1(wide-side)":
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_71_s}*SL+{c_71_s}*FLC|FR<FC+{c_fl}*FR+{c_71_s}*SR+{c_71_s}*FRC"
-        if layout == "6.1":
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_sl}*SL+{c_bc}*BC|FR<FC+{c_fl}*FR+{c_sl}*SR+{c_bc}*BC"
-        if layout == "6.1(back)":
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_sl}*BL+{c_bc}*BC|FR<FC+{c_fl}*FR+{c_sl}*BR+{c_bc}*BC"
-        if layout == "6.1(front)":
-            return f"pan=stereo|FL<FLC+{c_fl}*FL+{c_sl}*SL|FR<FRC+{c_fl}*FR+{c_sl}*SR"
-        if layout in ("4.0", "4.1"):
-            return f"pan=stereo|FL<FC+{c_fl}*FL+{c_bc}*BC|FR<FC+{c_fl}*FR+{c_bc}*BC"
-        if layout == "quad":
-            return f"pan=stereo|FL<FL+{c_quad}*BL|FR<FR+{c_quad}*BR"
-        if layout == "quad(side)":
-            return f"pan=stereo|FL<FL+{c_quad}*SL|FR<FR+{c_quad}*SR"
-        if layout in ("3.0", "3.1"):
-            return f"pan=stereo|FL<FC+{c_fl}*FL|FR<FC+{c_fl}*FR"
-        if layout == "3.0(back)":
-            return f"pan=stereo|FL<FL+{c_bc}*BC|FR<FR+{c_bc}*BC"
-        if layout == "2.1":
-            return "pan=stereo|FL<FL+0.20*LFE|FR<FR+0.20*LFE"
-        if channels == 8:
-            return f"pan=stereo|c0<c2+{c_fl}*c0+{c_71_s}*c4+{c_71_s}*c6|c1<c2+{c_fl}*c1+{c_71_s}*c5+{c_71_s}*c7"
-        if channels == 6:
-            return f"pan=stereo|c0<c2+{c_fl}*c0+{c_sl}*c4|c1<c2+{c_fl}*c1+{c_sl}*c5"
-        if channels == 5:
-            return f"pan=stereo|c0<c2+{c_fl}*c0+{c_sl}*c3|c1<c2+{c_fl}*c1+{c_sl}*c4"
+    def side_mix(side):
+        main, wide = "F" + side, "F" + side + "C"
+        center = "FC" if "FC" in names else wide if wide in names else None
+        surrounds = [sp for sp in ("S" + side, "B" + side, wide) if sp in names and sp != center]
+        weight = paired if len(surrounds) > 1 else single if center else quad
+        terms = []
 
-    elif mode == "standard":
-        # Neutral ITU-R BS.775 / RFC 7845 stereo downmix with '<' clipping protection
-        if layout in ("5.1(side)", "5.0(side)"):
-            return "pan=stereo|FL<FL+0.707*FC+0.707*SL|FR<FR+0.707*FC+0.707*SR"
-        if layout in ("5.1", "5.1(back)", "5.0", "5.0(back)"):
-            return "pan=stereo|FL<FL+0.707*FC+0.707*BL|FR<FR+0.707*FC+0.707*BR"
-        if layout == "7.1":
-            return "pan=stereo|FL<FL+0.707*FC+0.50*SL+0.50*BL|FR<FR+0.707*FC+0.50*SR+0.50*BR"
-        if layout == "7.1(wide)":
-            return "pan=stereo|FL<FL+0.707*FC+0.50*BL+0.50*FLC|FR<FR+0.707*FC+0.50*BR+0.50*FRC"
-        if layout == "7.1(wide-side)":
-            return "pan=stereo|FL<FL+0.707*FC+0.50*SL+0.50*FLC|FR<FR+0.707*FC+0.50*SR+0.50*FRC"
-        if layout == "6.1":
-            return "pan=stereo|FL<FL+0.707*FC+0.707*SL+0.50*BC|FR<FR+0.707*FC+0.707*SR+0.50*BC"
-        if layout == "6.1(back)":
-            return "pan=stereo|FL<FL+0.707*FC+0.707*BL+0.50*BC|FR<FR+0.707*FC+0.707*BR+0.50*BC"
-        if layout == "6.1(front)":
-            return "pan=stereo|FL<FL+0.707*FLC+0.707*SL|FR<FR+0.707*FRC+0.707*SR"
-        if layout in ("4.0", "4.1"):
-            return "pan=stereo|FL<FL+0.707*FC+0.50*BC|FR<FR+0.707*FC+0.50*BC"
-        if layout == "quad":
-            return "pan=stereo|FL<FL+0.707*BL|FR<FR+0.707*BR"
-        if layout == "quad(side)":
-            return "pan=stereo|FL<FL+0.707*SL|FR<FR+0.707*SR"
-        if layout in ("3.0", "3.1"):
-            return "pan=stereo|FL<FL+0.707*FC|FR<FR+0.707*FC"
-        if layout == "3.0(back)":
-            return "pan=stereo|FL<FL+0.50*BC|FR<FR+0.50*BC"
-        if layout == "2.1":
-            return "pan=stereo|FL<FL+0.50*LFE|FR<FR+0.50*LFE"
-        if channels == 8:
-            return "pan=stereo|c0<c0+0.707*c2+0.50*c4+0.50*c6|c1<c1+0.707*c2+0.50*c5+0.50*c7"
-        if channels == 6:
-            return "pan=stereo|c0<c0+0.707*c2+0.707*c4|c1<c1+0.707*c2+0.707*c5"
-        if channels == 5:
-            return "pan=stereo|c0<c0+0.707*c2+0.707*c3|c1<c1+0.707*c2+0.707*c4"
+        def add(speaker, coefficient=None):
+            if speaker in names:
+                label = f"c{names.index(speaker)}" if positional else speaker
+                terms.append(f"{coefficient}*{label}" if coefficient else label)
 
-    # Generic fallback for exotic layouts
-    return "aresample=ochl=stereo"
+        if mode == "standard":
+            add(main)
+            add(center, "0.707")
+        else:
+            add(center)
+            add(main, front if center else None)
+        for speaker in surrounds:
+            add(speaker, weight)
+        add("BC", back_center)
+        if bass and set(names) == {"FL", "FR", "LFE"}:
+            add("LFE", bass)
+        return "+".join(terms) or "0*" + names[0]
+
+    left, right = ("c0", "c1") if positional else ("FL", "FR")
+    return f"pan=stereo|{left}<{side_mix('L')}|{right}<{side_mix('R')}"
 
 
 def _build_resample_filter(has_soxr):
@@ -2254,6 +2258,44 @@ def _build_resample_filter(has_soxr):
     if has_soxr:
         return "aresample=48000:resampler=soxr:precision=28"
     return "aresample=48000"
+
+
+def _restore_delay_sec(audio_restore, sample_rate):
+    """Match FFmpeg's whole-sample lookahead before resampling to 48 kHz."""
+    # afftdn buffers two 12.5 ms hops. anlmdn rounds patch and research separately.
+    samples = 2 * (sample_rate // 80) if "fft" in audio_restore else 0
+    if "nlmeans" in audio_restore:
+        samples += round(sample_rate * 0.002) + round(sample_rate * 0.006)
+    return samples / sample_rate
+
+
+def build_audio_pre_gain_filters(layout_filter, audio_restore, audio_drc, source_sample_rate, has_soxr):
+    """Common Pass 1 and Pass 2 signal path, up to the meter or gain stage."""
+    filters = []
+    if audio_restore or audio_drc != "off" or layout_filter or source_sample_rate != 48000:
+        filters.append("aformat=sample_fmts=fltp")
+    delay_sec = _restore_delay_sec(audio_restore, source_sample_rate)
+    if delay_sec:
+        # Pad the input so the denoisers flush real audio through the end of the track.
+        filters.extend(["asetpts=PTS-STARTPTS", f"apad=pad_dur={delay_sec:.6f}"])
+    filters.extend(spec for name, spec in AUDIO_RESTORE_FILTERS.items() if name in audio_restore)
+    if delay_sec:
+        filters.extend([f"atrim=start={delay_sec:.6f}", "asetpts=PTS-STARTPTS"])
+    if layout_filter:
+        # Reuse the float conversion and timestamp reset for the standalone LFE chain.
+        layout_filter = layout_filter.removeprefix("aformat=sample_fmts=fltp,")
+        if delay_sec:
+            layout_filter = layout_filter.removeprefix("asetpts=PTS-STARTPTS,")
+        filters.append(layout_filter)
+    if audio_drc != "off":
+        threshold, ratio, attack, release = AUDIO_DRC_PRESETS[audio_drc]
+        filters.append(
+            f"acompressor=threshold={threshold}:ratio={ratio}:attack={attack}:release={release}"
+            ":makeup=1:knee=2.82843:detection=rms:link=average"
+        )
+    if source_sample_rate != 48000:
+        filters.append(_build_resample_filter(has_soxr))
+    return filters
 
 
 def extract_stream_sample_rate(stream):
@@ -2445,7 +2487,7 @@ def _fmt_level(value, unit, fmt=".1f"):
     return f"{value:{fmt}} {unit}" if value is not None else f"-inf {unit}"
 
 
-def _measure_loudness(source_file, stream_index, downmix_filter, is_mono, duration_sec=None):
+def _measure_loudness(source_file, stream_index, pre_gain_filters, is_mono, duration_sec=None):
     """Pass 1: EBU R128 integrated loudness, LRA and true peak of exactly what Pass 2 encodes.
 
     The downmix filter (if any) runs before the meter, in float, so downmix peaks
@@ -2453,8 +2495,7 @@ def _measure_loudness(source_file, stream_index, downmix_filter, is_mono, durati
     'i' = None for silent/near-silent tracks, or None if the meter output could
     not be parsed.
     """
-    meter = _ebur128_meter(is_mono)
-    af_chain = f"{downmix_filter},{meter}" if downmix_filter else meter
+    af_chain = ",".join([*pre_gain_filters, _ebur128_meter(is_mono)])
 
     mono_note = " (mono measured as dual-mono)" if is_mono else ""
     print(f"      - [Norm] Pass 1 — measuring loudness, true peak & LRA (EBU R128){mono_note}...")
@@ -2513,6 +2554,7 @@ def evaluate_verification(
     expected_i,
     source_silent,
     source_durations,
+    limiter=False,
 ):
     """Turn post-Opus measurements into (warnings, notes).
 
@@ -2562,7 +2604,9 @@ def evaluate_verification(
     # Loudness drift (normalized tracks only)
     if normalized and post_i is not None:
         drift = post_i - expected_i
-        if abs(drift) > VERIFY_LOUDNESS_TOLERANCE_LU:
+        if limiter and drift < -VERIFY_LOUDNESS_TOLERANCE_LU:
+            notes.append(f"Loudness is {abs(drift):.1f} LU below target. The DRC limiter can trim peaks.")
+        elif abs(drift) > VERIFY_LOUDNESS_TOLERANCE_LU:
             warnings.append(
                 f"LOUDNESS DRIFT: post-Opus integrated loudness {post_i:.1f} LUFS deviates "
                 f"{drift:+.1f} LU from the expected {expected_i:.1f} LUFS "
@@ -2595,6 +2639,7 @@ def verify_opus_track(
     source_silent,
     source_durations,
     duration_sec=None,
+    limiter=False,
 ):
     """Post-encode verification: re-measure the decoded Opus file (EBU R128 + duration)."""
     print("    - Verifying encoded Opus (EBU R128 loudness, true peak, LRA, duration)...")
@@ -2632,6 +2677,7 @@ def verify_opus_track(
             expected_i=expected_i,
             source_silent=source_silent,
             source_durations=source_durations,
+            limiter=limiter,
         )
 
     dur_text = f"{encoded_duration:.3f} s" if encoded_duration is not None else "unknown"
@@ -2742,6 +2788,21 @@ def _pipe_ffmpeg_to_opusenc(ffmpeg_cmd, opusenc_cmd, duration_sec=None):
             f"Audio encoding pipeline failed (ffmpeg exit={ff_rc}, opusenc exit={op_proc.returncode})."
         )
 
+    # A non-seekable pipe cannot rewrite its header, and many decoders have no
+    # drc_scale option. Suppress only these expected notices and live progress.
+    warning_count = 0
+    warning_limit = 20
+    for line in _clean_console_lines(ff_stderr_text):
+        if re.match(r"^\s*(?:size|Lsize|frame)=", line) or line.endswith("unable to rewrite FLAC header."):
+            continue
+        if "Codec AVOption drc_scale" in line and "has not been used" in line:
+            continue
+        warning_count += 1
+        if warning_count <= warning_limit:
+            print(f"      - [ffmpeg] {line}", file=sys.stderr)
+    if warning_count > warning_limit:
+        print(f"      - ... ({warning_count - warning_limit} more FFmpeg warning line(s) suppressed)", file=sys.stderr)
+
     for line in _clean_console_lines(op_output_text):
         # Skip raw progress bar lines that might survive
         if re.match(r"^\[[/\\|\-\s]\]\s+\d{2}:\d{2}:", line):
@@ -2765,6 +2826,9 @@ def convert_audio_track(
     duration_sec=None,
     verify=True,
     source_durations=None,
+    audio_drc="off",
+    audio_restore=(),
+    channelmap=None,
 ):
     """Optionally downmix & normalize an audio stream, pipe it to Opus, then verify it.
 
@@ -2777,35 +2841,37 @@ def convert_audio_track(
     is_mono = final_channels == 1
     layout_desc = channel_layout or f"{channels}ch"
 
-    # Pass 1 measures the float-headroom variant of the downmix ('lfe' pan '=');
-    # Pass 2 keeps it only if a measured linear gain follows, else falls back to '<'.
-    downmix_filter = None
+    layout_filter = channelmap
     if should_downmix:
-        downmix_filter = build_downmix_filter(
-            channels, channel_layout, downmix_mode, float_headroom=not no_norm
-        )
+        layout_filter = build_downmix_filter(channels, channel_layout, downmix_mode, float_headroom=not no_norm)
         print(f"    - Downmix ({downmix_mode}): {layout_desc} -> stereo")
-        if downmix_mode == "lfe":
-            names = layout_channel_names(channel_layout)
-            if "firequalizer" in downmix_filter:
-                selector = "positional c3" if names is None else "LFE channel"
-                print(
-                    f"      - LFE low-pass: {LFE_LOWPASS_HZ} Hz 4th-order Butterworth, zero-phase "
-                    f"({selector}; delay-compensated, no A/V shift)"
-                )
-            elif downmix_filter.startswith("aresample"):
-                print("      - LFE low-pass: skipped (unrecognized layout; generic aresample stereo fallback)")
-            else:
-                print("      - LFE low-pass: skipped (layout has no LFE channel)")
-            unmixed = lfe_downmix_unmixed_channels(channel_layout)
-            if unmixed:
-                print(
-                    "      - Note: channels not covered by the lfe fold-down matrix are dropped: "
-                    f"{', '.join(unmixed)}"
-                )
-        print(f"      - Filter: {downmix_filter}")
+        names = layout_channel_names(channel_layout, channels)
+        if names is None:
+            fallback = "positional pan" if "pan=" in layout_filter else "generic stereo resampling"
+            print(f"      - WARNING: Unknown speaker layout ({layout_desc}), using {fallback}.", file=sys.stderr)
+        else:
+            dropped = downmix_unmixed_channels(names, downmix_mode)
+            if dropped:
+                print(f"      - Channels dropped by {downmix_mode} downmix: {', '.join(dropped)}")
+        if "firequalizer" in layout_filter:
+            selector = "positional c3" if names is None else "LFE channel"
+            print(f"      - LFE low-pass: {LFE_LOWPASS_HZ} Hz zero-phase Butterworth ({selector}, delay-compensated)")
+    elif channelmap:
+        print(f"    - Relabeling {layout_desc} for FLAC/Opus: {channelmap}")
     else:
         print(f"    - Preserving channel layout ({layout_desc})")
+
+    if audio_drc != "off" and final_channels > 2:
+        print("    - Skipping --audio-drc for surround output to avoid linking gain to LFE.")
+        audio_drc = "off"
+    limiter = audio_drc != "off"
+    delay_sec = _restore_delay_sec(audio_restore, source_sample_rate)
+    if delay_sec:
+        print(f"    - Restore lookahead (~{delay_sec * 1000:.0f} ms) compensated via apad+atrim.")
+
+    pre_gain = build_audio_pre_gain_filters(layout_filter, audio_restore, audio_drc, source_sample_rate, has_soxr)
+    if pre_gain:
+        print(f"      - Pre-gain filters: {','.join(pre_gain)}")
 
     # Pass 1: loudness measurement (unless --no-norm)
     norm_stats = None
@@ -2817,7 +2883,7 @@ def convert_audio_track(
         norm_stats = _measure_loudness(
             source_file=source_file,
             stream_index=stream_index,
-            downmix_filter=downmix_filter,
+            pre_gain_filters=pre_gain,
             is_mono=is_mono,
             duration_sec=duration_sec,
         )
@@ -2833,15 +2899,13 @@ def convert_audio_track(
                 )
 
     if gain_plan is not None:
-        print(
-            f"      - [Norm] Pass 2 — pure linear gain {gain_plan['gain_db']:+.2f} dB "
-            "(no compression, no limiting; LRA preserved)"
-        )
+        dynamics = f"{audio_drc} DRC, peak limiter" if limiter else "LRA preserved"
+        print(f"      - [Norm] Pass 2 — linear gain {gain_plan['gain_db']:+.2f} dB ({dynamics})")
         if gain_plan["auto_lowered"]:
             print(
                 f"      - [Norm] Target auto-lowered from {norm_i:.1f} to "
-                f"{gain_plan['effective_target']:.1f} LUFS to preserve dynamic range and stay "
-                f"within {norm_tp:.1f} dBTP without dynamic compression "
+                f"{gain_plan['effective_target']:.1f} LUFS to stay "
+                f"within {norm_tp:.1f} dBTP "
                 f"(would need {gain_plan['needed_gain']:+.2f} dB, peak headroom allows "
                 f"{gain_plan['max_linear_gain']:+.2f} dB)."
             )
@@ -2851,18 +2915,17 @@ def convert_audio_track(
         )
     elif should_downmix and downmix_mode == "lfe" and not no_norm:
         # No gain follows, so the '=' pan could exceed 0 dBFS: renormalize instead.
-        downmix_filter = build_downmix_filter(channels, channel_layout, downmix_mode, float_headroom=False)
-        print("      - [Norm] No linear gain will be applied; using the renormalized '<' pan (cannot clip).")
+        safe_mix = build_downmix_filter(channels, channel_layout, downmix_mode, float_headroom=False)
+        pre_gain = build_audio_pre_gain_filters(safe_mix, audio_restore, audio_drc, source_sample_rate, has_soxr)
+        print("      - [Norm] No linear gain will be applied. Using the renormalized '<' pan.")
 
     # Pass 2 (or single-pass when --no-norm): filtergraph -> 48 kHz FLAC pipe -> opusenc
-    af_parts = []
-    if downmix_filter:
-        af_parts.append(downmix_filter)
+    af_parts = pre_gain.copy()
     if gain_plan is not None and gain_plan["gain_db"] != 0.0:
         af_parts.append(f"volume={gain_plan['gain_db']:.4f}dB")
-    if source_sample_rate != 48000:
-        # Only non-48 kHz sources are resampled (once, soxr when available)
-        af_parts.append(_build_resample_filter(has_soxr))
+    if limiter:
+        limit = min(1.0, max(0.0625, 10 ** (norm_tp / 20)))
+        af_parts.append(f"alimiter=limit={limit:.10g}:attack=5:release=50:level=false:latency=true")
     af_parts.append("aformat=sample_fmts=s32:sample_rates=48000")
 
     bitrate_kbps = get_opus_bitrate_kbps(final_channels)
@@ -2921,6 +2984,7 @@ def convert_audio_track(
             expected_i=gain_plan["effective_target"] if gain_plan is not None else None,
             source_silent=source_silent,
             source_durations=source_durations or [],
+            limiter=limiter,
             duration_sec=duration_sec,
         )
 
@@ -2951,11 +3015,13 @@ def audio_verification_status(audio_plan, verify):
     """One-line audio/verification status for the per-file console summary and batch summary."""
     encoded = [item for item in audio_plan if item.get("kind") == "encode"]
     remuxed = len(audio_plan) - len(encoded)
-    remux_text = f", {remuxed} remuxed" if remuxed else ""
+    incompatible = [item["incompatible"] for item in audio_plan if item.get("incompatible")]
+    reason = f" (Opus-incompatible: {', '.join(incompatible)})" if incompatible else ""
+    remux_text = f", {remuxed} remuxed{reason}" if remuxed else ""
     if not audio_plan:
         return "no audio tracks"
     if not encoded:
-        return f"{remuxed} track(s) remuxed (no Opus encode)"
+        return f"{remuxed} track(s) remuxed{reason} (no Opus encode)"
     if not verify:
         return f"{len(encoded)} Opus track(s){remux_text}, not verified (--no-verify)"
     warning_count = sum(len((item.get("verification") or {}).get("warnings") or []) for item in encoded)
@@ -2982,8 +3048,10 @@ def process_audio_tracks(
     no_norm=False,
     has_soxr=False,
     verify=True,
+    audio_drc="off",
+    audio_restore=(),
 ):
-    """Stereo/mono AAC & Opus remux (and >2ch when downmix is off). Other tracks stream to Opus.
+    """Plan remuxes and Opus encodes, honoring requested processing and speaker layout.
 
     Encoded tracks are re-measured after opusenc unless verify is False; each encode
     entry of the returned plan carries its 'verification' result (or None).
@@ -3001,9 +3069,10 @@ def process_audio_tracks(
     if no_norm:
         print("    - Loudness normalization: disabled (--no-norm)")
     else:
+        processing = "pure linear gain" if audio_drc == "off" else f"DRC ({audio_drc}) + linear gain + limiter"
         print(
             f"    - Loudness normalization: I={norm_i} LUFS, TP={norm_tp} dBTP "
-            "(two-pass EBU R128, pure linear gain; target auto-lowered if peaks require)"
+            f"(two-pass EBU R128, {processing}; target auto-lowered if peaks require)"
         )
     print(f"    - Post-encode verification: {'enabled' if verify else 'disabled (--no-verify)'}")
 
@@ -3047,16 +3116,45 @@ def process_audio_tracks(
             track_info += f", Delay: {delay}ms"
         print(f"Processing {track_info}")
 
-        # Keep AAC/Opus untouched unless downmix is enabled AND track has >2 channels
-        keep_as_is = codec in REMUX_CODECS and not (downmix_mode is not None and channels > 2)
+        downmix = downmix_mode is not None and channels > 2
+        track_drc = audio_drc
+        channelmap = None
+        output_layout = "stereo" if downmix else channel_layout
+        if not downmix and channels > 2:
+            if track_drc != "off":
+                print("    - Skipping --audio-drc for surround output to avoid linking gain to LFE.")
+                track_drc = "off"
+            action, output_layout, channelmap = plan_opus_surround_layout(channel_layout, channels)
+            if action == "remux" or (action == "unknown" and codec in REMUX_CODECS):
+                if action == "remux":
+                    reason = f"{layout_str} is incompatible with Opus mapping family 1."
+                else:
+                    reason = f"{codec.upper()} {layout_str} speaker layout is unreported or unknown."
+                    if audio_restore:
+                        reason += " Cannot safely re-encode for restoration."
+                print(
+                    f"    - WARNING: {reason} Remuxing the original track untouched, bypassing audio filters.",
+                    file=sys.stderr,
+                )
+                if mkv_id is None:
+                    raise RuntimeError(f"No mkvmerge track ID to safely remux audio stream #{idx}.")
+                entry = {"kind": "remux", "mkv_id": str(mkv_id)}
+                if action == "remux":
+                    entry["incompatible"] = layout_str
+                plan.append(entry)
+                continue
+            if action == "unknown":
+                print(f"    - WARNING: Unknown {layout_str} speaker order. Cannot confirm Opus mapping.", file=sys.stderr)
 
-        if keep_as_is and mkv_id is not None:
+        keep_as_is = codec in REMUX_CODECS and not downmix and mkv_id is not None
+        if keep_as_is and not audio_restore and track_drc == "off":
             print(f"    - Remux (keeping original {codec.upper()} {bitrate}), skip re-encode")
             plan.append({"kind": "remux", "mkv_id": str(mkv_id)})
         else:
             bitrate_info = f"{codec.upper()} {bitrate}"
-            if codec in REMUX_CODECS:
-                print(f"    - Downmixing {channels}ch {codec.upper()} to stereo Opus ({downmix_mode})")
+            if keep_as_is:
+                print(f"    - Re-encoding {codec.upper()} to apply requested audio filters "
+                      f"(DRC={track_drc}, restore={','.join(audio_restore) or 'none'}).")
             else:
                 print(f"    - Re-encoding '{codec}' to Opus")
             opus_path, out_channels, _, verification = convert_audio_track(
@@ -3074,11 +3172,15 @@ def process_audio_tracks(
                 has_soxr=has_soxr,
                 duration_sec=duration_sec,
                 verify=verify,
+                audio_drc=track_drc,
+                audio_restore=audio_restore,
+                channelmap=channelmap,
                 source_durations=source_duration_candidates(track_duration_sec, delay),
             )
             plan.append({
                 "kind": "encode",
                 "path": opus_path,
+                "layout": output_layout,
                 "verification": verification,
                 "desc": (
                     f"Stream #{idx} (TID {mkv_id}) {codec} {channel_layout or f'{channels}ch'} "
@@ -3099,6 +3201,58 @@ def process_audio_tracks(
     print_verification_summary(plan)
     print("--- Finished Audio Processing ---")
     return plan
+
+
+def _audio_starts(path):
+    streams = ffprobe_json(path)["streams"]
+    video = next((s for s in streams if s.get("codec_type") == "video"
+                  and not s.get("disposition", {}).get("attached_pic")), {})
+    video_start = _finite_float(video.get("start_time"), None)
+    audio = []
+    for stream in streams:
+        if stream.get("codec_type") == "audio":
+            start = _finite_float(stream.get("start_time"), None)
+            offset = start - video_start if start is not None and video_start is not None else None
+            audio.append((stream, offset))
+    return audio
+
+
+def verify_final_mkv(source, muxed, audio_plan, downmix_mode):
+    """Check stream headers only. A resumed mux may have no in-memory audio plan."""
+    warnings = []
+    try:
+        original = _audio_starts(source)
+        final = _audio_starts(muxed)
+        if len(final) != len(original):
+            warnings.append(f"Expected {len(original)} audio streams, found {len(final)}.")
+        for i, ((src, before), (dst, after)) in enumerate(zip(original, final)):
+            label = f"Audio #{i + 1}"
+            channels = int(src["channels"])
+            layout = src.get("channel_layout")
+            if downmix_mode and channels > 2:
+                channels, layout = 2, "stereo"
+            elif audio_plan is not None:
+                layout = audio_plan[i].get("layout", layout)
+            elif channels > 2 and src.get("codec_name") not in REMUX_CODECS:
+                _, layout, _ = plan_opus_surround_layout(layout, channels)
+
+            actual = dst.get("channel_layout")
+            if dst.get("channels") != channels:
+                warnings.append(f"{label} expected {channels}ch, found {dst.get('channels')}ch.")
+            elif layout_channel_names(layout) and layout_channel_names(layout) != layout_channel_names(actual):
+                warnings.append(f"{label} expected {layout}, found {actual or 'unknown layout'}.")
+            if before is None or after is None:
+                warnings.append(f"{label} cannot compare A/V starts (missing timestamp).")
+            # Allow for Opus pre-skip and Matroska timestamp rounding.
+            elif abs(after - before) > 0.050:
+                warnings.append(f"{label} A/V offset changed from {before:+.3f}s to {after:+.3f}s.")
+    except Exception as exc:
+        warnings.append(f"Could not complete final stream check ({exc}).")
+    for warning in warnings:
+        print(f"    - [Final MKV] WARNING: {warning}", file=sys.stderr)
+    if not warnings:
+        print("    - [Final MKV] Audio stream count, layouts and relative A/V starts OK.")
+    return warnings
 
 
 def mux_final(dest, xav_output, source_file, audio_plan, clean_fonts=True, work_dir=None):
@@ -4067,6 +4221,8 @@ def main(
     lp=None,
     buff=None,
     xav_tui=False,
+    audio_drc="off",
+    audio_restore=(),
 ):
     ensure_supported_os()
     if check_only:
@@ -4103,9 +4259,9 @@ def main(
             )
         for warn in grain_warnings:
             print(f"WARNING: {warn}")
-        check_tools(report_only=True, xav_caps=xav_caps)
+        check_tools(report_only=True, xav_caps=xav_caps, audio_drc=audio_drc, audio_restore=audio_restore)
         return
-    has_soxr, xav_caps = check_tools()
+    has_soxr, xav_caps = check_tools(audio_drc=audio_drc, audio_restore=audio_restore)
     _, _, startup_grain_warnings = resolve_xav_grain(grain, xav_caps=xav_caps)
     for warn in startup_grain_warnings:
         print(f"WARNING: {warn}")
@@ -4176,7 +4332,7 @@ def main(
                 print(
                     f"Normalization target: {file_norm_i} LUFS ({norm_source})  |  "
                     f"True-peak ceiling: {effective_norm_tp} dBTP  |  "
-                    "Pure linear gain (target auto-lowered if peaks require; LRA preserved)"
+                    "Linear gain (target auto-lowered if peaks require)"
                 )
             print("Post-encode verification: " + ("enabled" if verify else "DISABLED (--no-verify)"))
             print(
@@ -4190,7 +4346,8 @@ def main(
             track = video_track(media_info)
             audio_meta, sub_meta = collect_track_meta(file_path)
             is_vfr, target_cfr_fps = detect_vfr(media_info)
-            xav_input, extra_temps = prepare_xav_input(file_path, is_vfr, target_cfr_fps, track)
+            cpu_list = xav_cpu_plan(reserved_threads)["cpu_list"] if use_taskset else None
+            xav_input, extra_temps = prepare_xav_input(file_path, is_vfr, target_cfr_fps, track, cpu_list)
             xav_output = Path(f"temp-{file_path.stem}.mkv")
 
             run_xav(
@@ -4213,9 +4370,10 @@ def main(
             audio_temp_dir = None
             muxed = Path(f"output-{file_path.name}")
             extra_temps.append(muxed)
-            if file_is_usable(muxed):
+            audio_plan = None
+            if file_is_usable(muxed) and audio_drc == "off" and not audio_restore:
                 print(f"    - Reusing remuxed output (resume): {muxed}")
-                audio_status = "reused from resumed remux (not re-verified)"
+                audio_status = "resumed remux (Opus measurements not repeated)"
             else:
                 audio_temp_dir = tempfile.mkdtemp(prefix="audio_tmp_")
                 print(f"Audio temporary directory created at: {audio_temp_dir}")
@@ -4228,6 +4386,8 @@ def main(
                     no_norm=no_norm,
                     has_soxr=has_soxr,
                     verify=verify,
+                    audio_drc=audio_drc,
+                    audio_restore=audio_restore,
                 )
                 audio_status = audio_verification_status(audio_plan, verify)
                 mux_final(
@@ -4238,6 +4398,10 @@ def main(
 
             strip_titles(muxed)
             restore_track_meta(muxed, audio_meta, sub_meta)
+            if verify:
+                mux_warnings = verify_final_mkv(file_path, muxed, audio_plan, file_downmix_mode)
+                if mux_warnings:
+                    audio_status += f", {len(mux_warnings)} final MKV WARNING(S) — see log"
 
             print("Moving files to final destinations...")
             shutil.move(str(file_path), DIR_ORIGINAL / file_path.name)
@@ -4327,7 +4491,7 @@ if __name__ == "__main__":
         "--no-downmix",
         action="store_true",
         help=(
-            "Preserve original surround channel layouts (also keeps >2ch AAC/Opus untouched; "
+            "Preserve surround, remuxing Opus-incompatible layouts (keeps >2ch AAC/Opus by default, "
             f"defaults loudness target to {DEFAULT_NORM_I} LUFS unless --norm-i is set). "
             "Can also be enabled per file by ending the filename with 'nodownmix' before '.mkv' "
             "(e.g. Movie.2016.GROUP.nodownmix.mkv, case-insensitive; tag is kept on the output)."
@@ -4372,13 +4536,27 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
+        "--audio-drc",
+        choices=("off", *AUDIO_DRC_PRESETS),
+        default="off",
+        help="Compress dynamics and limit peaks at --norm-tp for mono/stereo output (default: off).",
+    )
+    parser.add_argument(
+        "--audio-restore",
+        type=parse_audio_restore,
+        default=(),
+        metavar="FILTERS",
+        help="Comma-separated restoration filters in processing order: declick,declip,fft,nlmeans. "
+             "Restoration or active DRC re-encodes otherwise untouched AAC/Opus tracks.",
+    )
+    parser.add_argument(
         "--norm-i",
         type=float,
         default=None,
         metavar="LUFS",
         help=(
             "Target integrated loudness in LUFS. Reached with one linear gain when the "
-            "true-peak ceiling allows it, otherwise auto-lowered (no compression). "
+            "true-peak ceiling allows it, otherwise auto-lowered. "
             f"Default per file: {DEFAULT_NORM_I} with --no-downmix or a nodownmix tag (EBU R128), "
             f"{DEFAULT_NORM_I_BY_DOWNMIX['nightmode']} for nightmode/balanced downmix "
             f"(dialogue-forward TV/laptop), {DEFAULT_NORM_I_BY_DOWNMIX['standard']} for "
@@ -4408,14 +4586,14 @@ if __name__ == "__main__":
         help=(
             "Re-measure every encoded Opus track (EBU R128 loudness, true peak, LRA, duration) "
             "and warn about clipping risk, true-peak overshoot, loudness drift, "
-            "silence/corruption or duration mismatches (default: on)."
+            "silence/corruption or duration mismatches. Check final MKV streams and A/V starts (default: on)."
         ),
     )
     parser.add_argument(
         "--no-verify",
         dest="verify",
         action="store_false",
-        help="Skip the post-encode Opus verification pass for maximum speed.",
+        help="Skip post-encode Opus measurements and final MKV stream checks.",
     )
     parser.add_argument(
         "--nofontsclean", "-nfc",
@@ -4447,7 +4625,7 @@ if __name__ == "__main__":
         "--no-taskset",
         action="store_true",
         help=(
-            "Do not pin xav with taskset. "
+            "Do not pin xav or intermediate encoders with taskset. "
             "Workers still use the reserved-CPU formula unless --workers is set."
         ),
     )
@@ -4487,11 +4665,11 @@ if __name__ == "__main__":
         help="Check required tools and fonttools, then exit. Does not encode.",
     )
     args = parser.parse_args()
-    if not args.no_norm:
-        if args.norm_i is not None and not (
-            math.isfinite(args.norm_i) and NORM_I_RANGE[0] <= args.norm_i <= NORM_I_RANGE[1]
-        ):
-            parser.error(f"--norm-i must be between {NORM_I_RANGE[0]} and {NORM_I_RANGE[1]} LUFS.")
+    if not args.no_norm and args.norm_i is not None and not (
+        math.isfinite(args.norm_i) and NORM_I_RANGE[0] <= args.norm_i <= NORM_I_RANGE[1]
+    ):
+        parser.error(f"--norm-i must be between {NORM_I_RANGE[0]} and {NORM_I_RANGE[1]} LUFS.")
+    if not args.no_norm or args.audio_drc != "off":
         if not (math.isfinite(args.norm_tp) and NORM_TP_RANGE[0] <= args.norm_tp <= NORM_TP_RANGE[1]):
             parser.error(f"--norm-tp must be between {NORM_TP_RANGE[0]} and {NORM_TP_RANGE[1]} dBTP.")
     if args.grain is not None and not (-1 <= args.grain <= 50):
@@ -4506,6 +4684,8 @@ if __name__ == "__main__":
         norm_i=args.norm_i,
         norm_tp=args.norm_tp,
         no_norm=args.no_norm,
+        audio_drc=args.audio_drc,
+        audio_restore=args.audio_restore,
         verify=args.verify,
         no_font_clean=args.nofontsclean,
         check_only=args.check,
