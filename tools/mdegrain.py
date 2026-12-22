@@ -10,6 +10,9 @@
 #      for 8/10/12-bit 4:2:0), run resolution-adaptive MDegrain2 (mvtools), then
 #      error-diffusion dither to yuv420p10le (the format xav always encodes).
 #      Strength: default thsad 250, --low 150, --high 350, or --thsad N (thsadc = thsad // 2).
+#      Opt-in: --bm3d replaces MDegrain2 with CPU BM3D (float32), and
+#      --deband low|medium|high debands after denoise, before the dither. Both use
+#      vszip (fallbacks on VapourSynth before R81: bm3dcpu, neo_f3kdb).
 #   3. Encode to visually transparent yuv420p10le (normal GOP, no fastdecode bloat):
 #        <=1080p SDR        -> libx264 10-bit CRF 0 veryfast yuv420p10le
 #        above 1080p or HDR -> libx265 10-bit CRF 0 superfast yuv420p10le
@@ -50,6 +53,14 @@ REQUIRED_PLUGINS = (
     ("mv", "vapoursynth-plugin-mvtools"),
     ("zsmooth", "vapoursynth-plugin-zsmooth-bin"),
 )
+# Only needed for --deband and --bm3d. API 4, so it loads on VapourSynth R81 (Arch extra).
+VSZIP_PLUGIN = ("vszip", "vapoursynth-plugin-vszip")
+# API 3 fallbacks, usable on VapourSynth before R81 only.
+LEGACY_PLUGINS = (("neo_f3kdb", "--deband"), ("bm3dcpu", "--bm3d"))
+# --deband plugins in order of preference. vszip renamed Deband to DebandF3K in 25.0.0.
+DEBAND_BACKENDS = (("vszip", "DebandF3K"), ("vszip", "Deband"), ("neo_f3kdb", "Deband"))
+# --bm3d plugins in order of preference.
+BM3D_BACKENDS = (("vszip", "BM3D"), ("bm3dcpu", "BM3Dv2"))
 PLUGIN_PATH_FILE = Path("/etc/profile.d/vapoursynth-plugins.sh")
 PLUGIN_PATH_LINE = (
     "echo 'export VAPOURSYNTH_EXTRA_PLUGIN_PATH=/usr/lib/vapoursynth' "
@@ -59,6 +70,18 @@ PLUGIN_PATH_LINE = (
 DEFAULT_THSAD = 250
 THSAD_LOW = 150
 THSAD_HIGH = 350
+
+# --deband thresholds on vszip's 8-bit 0..255 scale (y = cb = cr). Halved for PQ/HLG sources.
+DEBAND_PRESETS = {"low": 0.5, "medium": 0.75, "high": 1.0}
+DEBAND_NEO_SCALE = 64  # neo_f3kdb thresholds are 14-bit: vszip 1.0 == neo_f3kdb 64
+DEBAND_RANGE = 15
+
+# --bm3d (CPU only). Chroma sigma is half of luma.
+DEFAULT_BM3D_SIGMA = 3.0
+BM3D_SIGMA_MIN, BM3D_SIGMA_MAX = 0.5, 25.0
+DEFAULT_BM3D_RADIUS = 1
+BM3D_RADIUS_MAX = 2
+
 # Cap VapourSynth framebuffer cache so 30 threads at 4K cannot balloon RAM.
 MAX_VS_CACHE_MIB = 8192
 # Same reservation as xav_automation.py. 32 threads → CPUs 0-29.
@@ -1377,6 +1400,11 @@ def _zimg_matrix(color, track):
     return "2020ncl" if is_hdr(track) else "709"
 
 
+def zimg_range(color):
+    """zimg range name of the source. GRAY -> YUV must set it: zimg's YUV output default is limited."""
+    return "full" if (color or {}).get("names", {}).get("color_range") == "pc" else "limited"
+
+
 def conform_work_format(clip, track, color):
     """Convert any input to 16-bit YUV 4:2:0 before MDegrain2.
 
@@ -1396,7 +1424,9 @@ def conform_work_format(clip, track, color):
     kwargs = {"format": vs.YUV420P16}
     if family == vs.RGB:
         kwargs["matrix_s"] = _zimg_matrix(color, track)
-    elif family not in (vs.YUV, vs.GRAY):
+    elif family == vs.GRAY:
+        kwargs["range_in_s"] = kwargs["range_s"] = zimg_range(color)
+    elif family != vs.YUV:
         raise RuntimeError(f"unsupported color family {clip.format.name}")
     cloc = (color or {}).get("names", {}).get("chroma_location")
     if cloc in CHROMA_LOC_INFO:
@@ -1425,17 +1455,141 @@ def degrain_params(height, thsad):
     }
 
 
-def build_degrain(path, cachefile, thsad, threads, track, color):
-    """Load source, promote to 16-bit 4:2:0, run MDegrain2, error-diffusion dither to 10-bit."""
+def find_backend(candidates):
+    """First loaded (namespace, name, function) from (namespace, name) candidates, or None."""
+    import vapoursynth as vs
+    for namespace, name in candidates:
+        function = getattr(getattr(vs.core, namespace, None), name, None)
+        if function is not None:
+            return namespace, name, function
+    return None
+
+
+def bm3d_params(height, bm3d):
+    """Resolution-adaptive CPU BM3D parameters for a {"sigma", "radius"} request."""
+    if height > HEIGHT_4K:
+        block_step, bm_range = 8, 7
+    elif height <= HEIGHT_SD:
+        block_step, bm_range = 6, 9
+    else:
+        block_step, bm_range = 8, 9
+    return {
+        "sigma": bm3d["sigma"],
+        "sigma_c": bm3d["sigma"] / 2,
+        "radius": bm3d["radius"],
+        "block_step": block_step,
+        "bm_range": bm_range,
+    }
+
+
+def bm3d_label(params):
+    kind = "temporal V-BM3D" if params["radius"] else "spatial only"
+    return (
+        f"sigma={params['sigma']:g}/{params['sigma_c']:g}, radius={params['radius']} ({kind}), "
+        f"block_step={params['block_step']}, bm_range={params['bm_range']}"
+    )
+
+
+def apply_bm3d(work16, bm3d, track):
+    """Two-stage CPU BM3D (basic, then Wiener final) on YUV420P16.
+
+    Returns YUV420PS, so the deband stage or the final dither gets the undithered float result.
+    """
     import vapoursynth as vs
     core = vs.core
-    core.num_threads = threads
-    if core.max_cache_size > MAX_VS_CACHE_MIB:
-        core.max_cache_size = MAX_VS_CACHE_MIB
+    params = bm3d_params(work16.height, bm3d)
+    backend = find_backend(BM3D_BACKENDS)
+    if backend is None:
+        raise RuntimeError("--bm3d needs the vszip plugin (or bm3dcpu on VapourSynth before R81)")
+    namespace, name, denoise = backend
+    params["backend"] = f"{namespace}.{name}"
+    if is_hdr(track) and not bm3d["sigma_explicit"]:
+        print(
+            f"    - NOTE: HDR (PQ/HLG) source with the default BM3D sigma {params['sigma']:g}. "
+            "If dark detail softens, use a lower --bm3d-sigma (1.5-2.0)."
+        )
+    if work16.height > HEIGHT_4K:
+        frame_mib = work16.width * work16.height * 1.5 * 4 / 2**20
+        print(
+            f"    - NOTE: CPU BM3D above 1080p is slow and RAM-heavy: {frame_mib:.0f} MiB per float32 frame"
+            + (f", {2 * (2 * params['radius'] + 1)}x that per temporal intermediate" if params["radius"] else "")
+            + ". MDegrain2 is much faster."
+        )
+    work_s = core.resize.Point(work16, format=vs.YUV420PS)
+    common = dict(
+        sigma=[params["sigma"], params["sigma_c"], params["sigma_c"]],
+        block_step=[params["block_step"]],
+        bm_range=[params["bm_range"]],
+        radius=params["radius"],
+    )
+    basic = denoise(work_s, **common)
+    final = denoise(work_s, ref=basic, **common)
+    return final, params
 
-    clip = core.ffms2.Source(str(path), cachefile=str(cachefile))
-    work = conform_work_format(clip, track, color)
 
+def deband_params(level, track):
+    """Threshold for a --deband level (vszip 8-bit scale). PQ/HLG gets half the threshold."""
+    hdr = is_hdr(track)
+    thr = DEBAND_PRESETS[level]
+    if hdr:
+        thr /= 2
+    return {"level": level, "thr": thr, "range": DEBAND_RANGE, "hdr": hdr}
+
+
+def apply_deband(clip, level, track, color):
+    """Grain-free deband. Runs after denoise, before the 10-bit dither.
+
+    vszip takes 16-bit int and float32 clips, GRAY included, and keeps the format.
+    neo_f3kdb takes 16-bit YUV only, so float32 clips are converted first (undithered).
+    """
+    import vapoursynth as vs
+    core = vs.core
+    params = deband_params(level, track)
+    backend = find_backend(DEBAND_BACKENDS)
+    if backend is None:
+        raise RuntimeError("--deband needs the vszip plugin (or neo_f3kdb on VapourSynth before R81)")
+    if params["hdr"]:
+        print(
+            f"    - NOTE: HDR (PQ/HLG) source: --deband {level} thresholds halved "
+            f"({DEBAND_PRESETS[level]:g} -> {params['thr']:g}) to keep dark PQ/HLG gradients intact."
+        )
+    namespace, name, deband = backend
+    keep_tv = zimg_range(color) != "full"
+    thr = params["thr"]
+    # grain stays 0: baked-in grain bloats the CRF 0 intermediate and fights
+    # downstream film grain synthesis. The only dither is the final 10-bit one.
+    if namespace == "vszip":
+        out = deband(
+            clip,
+            range=params["range"],
+            thr=[thr, thr, thr],
+            grain=[0.0, 0.0],
+            sample_mode=2,
+            keep_tv_range=keep_tv,
+        )
+        params["label"] = f"{namespace}.{name} {clip.format.name}, thr={thr:g}"
+    else:
+        if clip.format.sample_type == vs.FLOAT:
+            clip = core.resize.Point(clip, format=vs.YUV420P16, dither_type="none")
+        thr14 = round(thr * DEBAND_NEO_SCALE)
+        out = deband(
+            clip,
+            range=params["range"],
+            y=thr14, cb=thr14, cr=thr14,
+            grainy=0, grainc=0,
+            sample_mode=2,
+            keep_tv_range=keep_tv,
+            output_depth=16,
+        )
+        params["label"] = f"{namespace}.{name} {clip.format.name}, y/cb/cr={thr14}"
+    params["label"] += f", range={params['range']}, grain=0"
+    return out, params
+
+
+def apply_mdegrain2(work, thsad):
+    """Resolution-adaptive MDegrain2 on a YUV420P16 clip."""
+    import vapoursynth as vs
+    core = vs.core
     params = degrain_params(work.height, thsad)
     pre = core.zsmooth.RemoveGrain(work, mode=12)
     for _ in range(params["prefilter_passes"] - 1):
@@ -1460,6 +1614,28 @@ def build_degrain(path, cachefile, thsad, threads, track, color):
         work, sup_render, bv1, fv1, bv2, fv2,
         thsad=params["thsad"], thsadc=params["thsadc"], thscd1=400, thscd2=130,
     )
+    return denoised, params
+
+
+def build_degrain(path, cachefile, thsad, threads, track, color, deband=None, bm3d=None):
+    """Load source, promote to 16-bit 4:2:0, denoise, optional deband, error-diffusion dither to 10-bit."""
+    import vapoursynth as vs
+    core = vs.core
+    core.num_threads = threads
+    if core.max_cache_size > MAX_VS_CACHE_MIB:
+        core.max_cache_size = MAX_VS_CACHE_MIB
+
+    clip = core.ffms2.Source(str(path), cachefile=str(cachefile))
+    work = conform_work_format(clip, track, color)
+
+    if bm3d:
+        denoised, params = apply_bm3d(work, bm3d, track)  # YUV420PS
+    else:
+        denoised, params = apply_mdegrain2(work, thsad)
+    if deband:
+        denoised, db = apply_deband(denoised, deband, track, color)
+        print(f"    - Deband ({db['level']}): {db['label']}")
+    # The only dither in the graph, straight from 16-bit or (after BM3D) float32.
     out = core.resize.Point(denoised, format=vs.YUV420P10, dither_type="error_diffusion")
     return clip, out, params
 
@@ -1611,7 +1787,7 @@ def container_duration(identify):
     return int(identify["container"]["properties"].get("duration", 0)) / 1e9
 
 
-def process_file(file_path, thsad, threads):
+def process_file(file_path, thsad, threads, deband=None, bm3d=None):
     tmp_video = file_path.with_name(f".{file_path.stem}{TMP_SUFFIX}")
     ffindex = file_path.with_name(f".{file_path.stem}.mdeg-tmp.ffindex")
     muxed = file_path.with_name(f".{file_path.stem}.mdeg-mux.mkv")
@@ -1633,7 +1809,7 @@ def process_file(file_path, thsad, threads):
             raise RuntimeError("no video track in MediaInfo")
         scan = track.get("ScanType") or "Progressive"
         if str(scan).lower() != "progressive":
-            print(f"    - WARNING: ScanType is '{scan}'. MDegrain runs on full frames (no deinterlacing).")
+            print(f"    - WARNING: ScanType is '{scan}'. {'BM3D' if bm3d else 'MDegrain'} runs on full frames (no deinterlacing).")
         hdr_text = _hdr_text(track)
         if "dolby vision" in hdr_text or "dolbyvision" in hdr_text:
             print("    - WARNING: Dolby Vision RPU is not kept. Output is the HDR10/HLG base layer.")
@@ -1655,12 +1831,26 @@ def process_file(file_path, thsad, threads):
             file_path, track, is_vfr, target_cfr_fps, plan, color,
         )
 
-        print(f"    - Indexing (ffms2) and building 16-bit MDegrain2 (thsad={thsad}, threads={threads})...")
-        clip, out, deg = build_degrain(denoise_path, ffindex, thsad, threads, track, color)
+        if bm3d:
+            graph_desc = f"float32 CPU BM3D (sigma={bm3d['sigma']:g}, radius={bm3d['radius']}, threads={threads})"
+        else:
+            graph_desc = f"16-bit MDegrain2 (thsad={thsad}, threads={threads})"
+        print(f"    - Indexing (ffms2) and building {graph_desc}...")
+        clip, out, deg = build_degrain(
+            denoise_path, ffindex, thsad, threads, track, color, deband=deband, bm3d=bm3d,
+        )
+        if bm3d:
+            work_fmt = "YUV420P16 -> YUV420PS"
+            deg_desc = f"{deg['backend']} {bm3d_label(deg)}"
+        else:
+            work_fmt = "YUV420P16"
+            deg_desc = (
+                f"pel={deg['pel']}, blksize={deg['blksize']}/{deg['overlap']}, "
+                f"thsad={deg['thsad']}/{deg['thsadc']}, prefilter={deg['prefilter_passes']}x"
+            )
         print(
-            f"    - Denoise clip: {clip.width}x{clip.height} {clip.format.name} -> YUV420P16 -> {plan['pix_fmt']}, "
-            f"pel={deg['pel']}, blksize={deg['blksize']}/{deg['overlap']}, "
-            f"thsad={deg['thsad']}/{deg['thsadc']}, prefilter={deg['prefilter_passes']}x, "
+            f"    - Denoise clip: {clip.width}x{clip.height} {clip.format.name} -> {work_fmt} -> {plan['pix_fmt']}, "
+            f"{deg_desc}, "
             f"{out.fps_num}/{out.fps_den} fps, {out.num_frames} frames, scan={scan}"
         )
 
@@ -1733,12 +1923,28 @@ def loaded_plugin_namespaces():
     return {plugin.namespace for plugin in vs.core.plugins()}
 
 
-def plugin_setup_lines(missing, path_file=PLUGIN_PATH_FILE):
+def vszip_setup_lines(loaded):
+    """Install hint for --deband and --bm3d, whose primary plugin is vszip."""
+    namespace, package = VSZIP_PLUGIN[:2]
+    lines = [f"{namespace} provides --deband and --bm3d. Install it on Arch Linux (AUR):", f"  paru -S {package}"]
+    if loaded and namespace in loaded:
+        lines.insert(0, f"{namespace} is loaded, but this version lacks a needed filter. Update it to 24.0.0 or later.")
+    lines.append("With a pip-installed VapourSynth: pip install vapoursynth-vszip")
+    lines.append("Arch ships VapourSynth R81, which only loads API 4 plugins. vszip is API 4.")
+    lines.append("neo_f3kdb (--deband) and bm3dcpu (--bm3d) also work, but are API 3: VapourSynth before R81 only.")
+    return lines
+
+
+def plugin_setup_lines(missing, loaded=None, path_file=PLUGIN_PATH_FILE):
     """Hints for a failed plugin check. `missing` is (namespace, package) pairs."""
     lines = ["Required VapourSynth plugin(s) not loaded:"]
     for namespace, package in missing:
         lines.append(f"  {namespace:8} package: {package}")
-    namespaces = {namespace for namespace, _package in missing}
+    if VSZIP_PLUGIN in missing:
+        lines.extend(vszip_setup_lines(loaded))
+    namespaces = {namespace for namespace, _package in missing} - {VSZIP_PLUGIN[0]}
+    if not namespaces:
+        return lines  # vszip installs into VapourSynth's own plugin folder, no path needed
     if not path_file.is_file():
         lines.append("VapourSynth is not looking in /usr/lib/vapoursynth, so ffms2 stays hidden.")
         lines.append("Add the plugin path, then log out and back in, or reboot:")
@@ -1750,32 +1956,50 @@ def plugin_setup_lines(missing, path_file=PLUGIN_PATH_FILE):
     return lines
 
 
-def environment_status():
+def required_plugins_for(deband=None, bm3d=None):
+    """(namespace, package) pairs this run needs. BM3D replaces mvtools and zsmooth."""
+    req = [item for item in REQUIRED_PLUGINS if not bm3d or item[0] not in ("mv", "zsmooth")]
+    if deband or bm3d:
+        req.append(VSZIP_PLUGIN)
+    return req
+
+
+def missing_plugins(required, loaded, deband, bm3d):
+    """Entries of `required` that cannot run. A loaded neo_f3kdb or bm3dcpu stands in for vszip."""
+    if loaded is None:
+        return list(required)
+    unmet = False
+    if deband and find_backend(DEBAND_BACKENDS) is None:
+        unmet = True
+    if bm3d and find_backend(BM3D_BACKENDS) is None:
+        unmet = True
+    return [item for item in required if (unmet if item == VSZIP_PLUGIN else item[0] not in loaded)]
+
+
+def environment_status(deband=None, bm3d=None):
     """Required programs, HandBrake, and the VapourSynth plugins."""
+    required = required_plugins_for(deband, bm3d)
     tool_missing = [tool for tool in REQUIRED_TOOLS if shutil.which(tool) is None]
     handbrake = shutil.which("HandBrakeCLI") is not None
     loaded = loaded_plugin_namespaces()
-    if loaded is None:
-        plugin_missing = list(REQUIRED_PLUGINS)
-    else:
-        plugin_missing = [(namespace, package) for namespace, package in REQUIRED_PLUGINS if namespace not in loaded]
+    plugin_missing = missing_plugins(required, loaded, deband, bm3d)
     return tool_missing, handbrake, loaded, plugin_missing
 
 
-def check_environment(report_only=False):
+def check_environment(report_only=False, deband=None, bm3d=None):
     """Exit if a required program or plugin is missing.
 
     report_only prints every item and does not encode. A normal run prints
     only the failures.
     """
-    tool_missing, handbrake, loaded, plugin_missing = environment_status()
+    tool_missing, handbrake, loaded, plugin_missing = environment_status(deband, bm3d)
     if not report_only:
         if tool_missing:
             sys.exit(f"Required tool(s) not found in PATH: {', '.join(tool_missing)}")
         if loaded is None:
             sys.exit("Required Python package 'vapoursynth' is not installed.")
         if plugin_missing:
-            for line in plugin_setup_lines(plugin_missing):
+            for line in plugin_setup_lines(plugin_missing, loaded):
                 print(line)
             sys.exit(1)
         return
@@ -1791,9 +2015,19 @@ def check_environment(report_only=False):
     else:
         print("  OK      vapoursynth (Python package)")
     missing_namespaces = {namespace for namespace, _package in plugin_missing}
+
+    def plugin_state(namespace):
+        if namespace in missing_namespaces:
+            return "MISSING"
+        return "OK" if loaded is not None and namespace in loaded else "opt"
+
     for namespace, package in REQUIRED_PLUGINS:
-        state = "MISSING" if loaded is None or namespace in missing_namespaces else "OK"
-        print(f"  {state:7} {namespace} (package {package})")
+        print(f"  {plugin_state(namespace):7} {namespace} (package {package})")
+    namespace, package = VSZIP_PLUGIN
+    print(f"  {plugin_state(namespace):7} {namespace} (AUR package {package}; optional, only for --deband and --bm3d)")
+    for namespace, flag in LEGACY_PLUGINS:
+        if loaded is not None and namespace in loaded:
+            print(f"  OK      {namespace} (legacy fallback for {flag})")
     path_state = "OK" if PLUGIN_PATH_FILE.is_file() else "MISSING"
     print(f"  {path_state:7} {PLUGIN_PATH_FILE}")
     extra = os.environ.get("VAPOURSYNTH_EXTRA_PLUGIN_PATH")
@@ -1809,7 +2043,7 @@ def check_environment(report_only=False):
     if loaded is None:
         print("Required Python package 'vapoursynth' is not installed.")
     elif plugin_missing:
-        for line in plugin_setup_lines(plugin_missing):
+        for line in plugin_setup_lines(plugin_missing, loaded):
             print(line)
     if tool_missing:
         print(f"Missing required tools: {', '.join(tool_missing)}")
@@ -1820,12 +2054,12 @@ def check_environment(report_only=False):
     print("All required tools and plugins are available.")
 
 
-def main(thsad, reserved_threads):
+def main(thsad, reserved_threads, deband=None, bm3d=None):
     signal.signal(signal.SIGINT, on_sigint)
     plan = cpu_plan(reserved_threads)
     threads = apply_cpu_plan(plan)
 
-    check_environment()
+    check_environment(deband=deband, bm3d=bm3d)
     if not shutil.which("HandBrakeCLI"):
         print("Warning: HandBrakeCLI not found. VFR and failed CFR probes will use the ffmpeg fallback.")
 
@@ -1835,7 +2069,10 @@ def main(thsad, reserved_threads):
         return
     for folder in (DIR_COMPLETED, DIR_ORIGINAL, DIR_CONV_LOGS, DIR_FAILED):
         folder.mkdir(exist_ok=True, parents=True)
-    print(f"mdegrain: thsad={thsad}, CPU affinity {affinity_log_line(plan)} ({threads} threads)")
+    deg_info = f"bm3d(sigma={bm3d['sigma']:g}, radius={bm3d['radius']})" if bm3d else f"thsad={thsad}"
+    if deband:
+        deg_info += f", deband={deband}"
+    print(f"mdegrain: {deg_info}, CPU affinity {affinity_log_line(plan)} ({threads} threads)")
 
     any_failed = False
     unmoved = set()
@@ -1861,7 +2098,7 @@ def main(thsad, reserved_threads):
                 print(f"STARTING LOG FOR: {file_path.name}")
                 print(f"Processing started at: {started}")
                 print("----")
-                process_file(file_path, thsad, threads)
+                process_file(file_path, thsad, threads, deband=deband, bm3d=bm3d)
             except KeyboardInterrupt:
                 print("\nInterrupted. Source left in place, temp files removed.")
                 sys.stdout, sys.stderr = console_out, console_err
@@ -1896,6 +2133,25 @@ def main(thsad, reserved_threads):
         sys.exit(1)
 
 
+def resolve_bm3d(parser, args):
+    """Turn the --bm3d* flags into a request dict, or None when BM3D is off."""
+    enabled = args.bm3d or args.bm3d_sigma is not None
+    if args.bm3d_radius is not None:
+        if not enabled:
+            parser.error("--bm3d-radius needs --bm3d or --bm3d-sigma")
+        if not 0 <= args.bm3d_radius <= BM3D_RADIUS_MAX:
+            parser.error(f"--bm3d-radius must be 0..{BM3D_RADIUS_MAX}")
+    if args.bm3d_sigma is not None and not BM3D_SIGMA_MIN <= args.bm3d_sigma <= BM3D_SIGMA_MAX:
+        parser.error(f"--bm3d-sigma must be {BM3D_SIGMA_MIN:g}..{BM3D_SIGMA_MAX:g}")
+    if not enabled:
+        return None
+    return {
+        "sigma": DEFAULT_BM3D_SIGMA if args.bm3d_sigma is None else args.bm3d_sigma,
+        "radius": DEFAULT_BM3D_RADIUS if args.bm3d_radius is None else args.bm3d_radius,
+        "sigma_explicit": args.bm3d_sigma is not None,
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         prog="mdegrain.py",
@@ -1910,6 +2166,8 @@ For each *.mkv:
      denoised with resolution-adaptive MDegrain2 (mvtools, truemotion=0,
      thsadc = thsad // 2), and error-diffusion dithered to yuv420p10le.
      Strength is thsad 250, or --low (150), --high (350), or --thsad N.
+     --bm3d swaps MDegrain2 for CPU BM3D. --deband LEVEL debands after the
+     denoise, still in 16-bit or float, before the one dither. Both are off by default.
   3. encode to visually transparent yuv420p10le (normal GOP, no fastdecode)
        <=1080p SDR        -> libx264 10-bit CRF 0 veryfast (QP 12)
        above 1080p or HDR -> libx265 10-bit CRF 0 superfast
@@ -1928,8 +2186,11 @@ metadata are not kept. Intermediates are visually transparent near-lossless
 (~57-61 dB PSNR) to avoid 2.5-3.5x lossless filesize bloat before xav.
 
 Needs ffmpeg, ffprobe, mkvmerge, mediainfo, and the VapourSynth plugins
-ffms2, mvtools, and zsmooth. If a plugin does not load, the script names
-the package and, when needed, the /etc/profile.d plugin-path line.
+ffms2, mvtools, and zsmooth. --deband also needs vszip (AUR
+vapoursynth-plugin-vszip, or neo_f3kdb before VapourSynth R81), and --bm3d
+needs vszip (or bm3dcpu before R81) instead of mvtools and zsmooth. If a
+plugin does not load, the script names the package and, when needed, the
+/etc/profile.d plugin-path line.
 
 CPU pin matches xav_automation.py. The script counts logical CPUs and
 leaves the last --reserve-threads (default 2) free, so a 32-thread CPU
@@ -1959,6 +2220,12 @@ examples:
   mdegrain.py --thsad 200
       set the strength yourself
 
+  mdegrain.py --deband low
+      default denoise plus light debanding (no grain added; halved for HDR)
+
+  mdegrain.py --bm3d-sigma 2 --deband medium
+      CPU BM3D (luma sigma 2, chroma 1, temporal radius 1) plus medium debanding
+
   mdegrain.py --reserve-threads 4
       leave the last 4 logical CPUs free (default = 2; 32 threads → CPUs 0-27)
 
@@ -1973,6 +2240,17 @@ thsad guide: 150 = light, 250 = default, 350 = strong (thsadc is thsad // 2)""",
                         help=f"Light denoise. Same as --thsad {THSAD_LOW}.")
     parser.add_argument("--high", action="store_true",
                         help=f"Strong denoise. Same as --thsad {THSAD_HIGH}.")
+    parser.add_argument("--bm3d", action="store_true",
+                        help=(f"Denoise with CPU BM3D instead of MDegrain2 (sigma {DEFAULT_BM3D_SIGMA:g}, chroma half; "
+                              "much slower, needs the optional vszip plugin)."))
+    parser.add_argument("--bm3d-sigma", type=float, default=None, metavar="F",
+                        help=f"BM3D luma sigma, {BM3D_SIGMA_MIN:g}-{BM3D_SIGMA_MAX:g}; chroma is half. Implies --bm3d.")
+    parser.add_argument("--bm3d-radius", type=int, default=None, metavar="N",
+                        help=(f"BM3D temporal radius, 0-{BM3D_RADIUS_MAX}; 0 is spatial only "
+                              f"(default: {DEFAULT_BM3D_RADIUS})."))
+    parser.add_argument("--deband", choices=tuple(DEBAND_PRESETS), default=None,
+                        help=("Grain-free deband before the final 10-bit dither "
+                              "(default: off; needs the optional vszip plugin)."))
     parser.add_argument(
         "--reserve-threads",
         type=int,
@@ -1990,6 +2268,7 @@ thsad guide: 150 = light, 250 = default, 350 = strong (thsadc is thsad // 2)""",
     args = parser.parse_args()
     if args.reserve_threads < 0:
         parser.error("--reserve-threads must be >= 0")
+    bm3d = resolve_bm3d(parser, args)
     chosen = []
     if args.low:
         chosen.append("--low")
@@ -1997,6 +2276,8 @@ thsad guide: 150 = light, 250 = default, 350 = strong (thsadc is thsad // 2)""",
         chosen.append("--high")
     if args.thsad is not None:
         chosen.append("--thsad")
+    if bm3d:
+        chosen.append("--bm3d" if args.bm3d else "--bm3d-sigma")
     if len(chosen) > 1:
         print(
             "Warning: " + " and ".join(chosen) + " cannot be combined. "
@@ -2005,7 +2286,8 @@ thsad guide: 150 = light, 250 = default, 350 = strong (thsadc is thsad // 2)""",
             "  mdegrain.py\n"
             "  mdegrain.py --low\n"
             "  mdegrain.py --high\n"
-            "  mdegrain.py --thsad N"
+            "  mdegrain.py --thsad N\n"
+            "  mdegrain.py --bm3d [--bm3d-sigma F] [--bm3d-radius N]"
         )
         sys.exit(0)
     if args.low:
@@ -2020,6 +2302,6 @@ thsad guide: 150 = light, 250 = default, 350 = strong (thsadc is thsad // 2)""",
         thsad = DEFAULT_THSAD
     if args.check:
         print(f"CPU plan: {affinity_log_line(cpu_plan(args.reserve_threads))}")
-        check_environment(report_only=True)
+        check_environment(report_only=True, deband=args.deband, bm3d=bm3d)
         sys.exit(0)
-    main(thsad, args.reserve_threads)
+    main(thsad, args.reserve_threads, deband=args.deband, bm3d=bm3d)

@@ -27,6 +27,9 @@
 #                      temporal-spatial clamped resharpening. Outputs double-rate
 #                      progressive (59.94p / 50p) by default, or single-rate
 #                      (29.97p / 25p) with --single-rate.
+#      Opt-in: --deband low|medium|high runs vszip (or neo_f3kdb before VapourSynth
+#      R81) on the progressive 16-bit result (never on interlaced fields), before
+#      the dither below.
 #   4. Convert the now-progressive 16-bit clip to yuv420p10le (error-diffusion
 #      dither; Spline36 only if subsampling changed) and encode visually
 #      transparent CFR intermediates matching mdegrain.py / xav_automation.py:
@@ -89,6 +92,16 @@ VIVTC_PLUGIN = (
     "vapoursynth-plugin-vivtc-git",
     "VFM + VDecimate lossless IVTC & auto-cadence detection (AUR)",
 )
+# API 4, so it loads on VapourSynth R81 (Arch extra).
+VSZIP_PLUGIN = (
+    "vszip",
+    "vapoursynth-plugin-vszip",
+    "optional, only for --deband: CPU deband (AUR)",
+)
+# API 3 fallback, usable on VapourSynth before R81 only.
+LEGACY_PLUGINS = (("neo_f3kdb", "--deband"),)
+# --deband plugins in order of preference. vszip renamed Deband to DebandF3K in 25.0.0.
+DEBAND_BACKENDS = (("vszip", "DebandF3K"), ("vszip", "Deband"), ("neo_f3kdb", "Deband"))
 
 PLUGIN_PATH_FILE = Path("/etc/profile.d/vapoursynth-plugins.sh")
 PLUGIN_PATH_LINE = (
@@ -104,6 +117,12 @@ INTERRUPTED = False
 HEIGHT_SD = 576
 HEIGHT_4K = 1080
 XAV_PIX_FMTS = {"yuv420p", "yuv420p10le"}
+
+# --deband thresholds on vszip's 8-bit 0..255 scale (y = cb = cr). Halved for PQ/HLG sources.
+DEBAND_PRESETS = {"low": 0.5, "medium": 0.75, "high": 1.0}
+DEBAND_NEO_SCALE = 64  # neo_f3kdb thresholds are 14-bit: vszip 1.0 == neo_f3kdb 64
+DEBAND_RANGE = 15
+DEBAND_SKIP_HINT = "for progressive files use deint_degrain.py --no-degrain --deband"
 
 DEFAULT_MODE = "auto"
 DEFAULT_PRESET = "very-slow"
@@ -1793,6 +1812,11 @@ def decide_mode_from_stats(stats, fps_val, scan_type):
 
 # --- Self-contained 16-bit QTGMC & IVTC VapourSynth pipelines ---
 
+def zimg_range(color):
+    """zimg range name of the source. GRAY -> YUV must set it: zimg's YUV output default is limited."""
+    return "full" if (color or {}).get("names", {}).get("color_range") == "pc" else "limited"
+
+
 def _promote_16bit_preserve_subsampling(clip, track, color):
     """Promote to 16-bit integer WITHOUT altering interlaced chroma subsampling.
 
@@ -1818,6 +1842,83 @@ def _promote_16bit_preserve_subsampling(clip, track, color):
     return core.resize.Spline36(clip, format=target.id)
 
 
+def find_backend(candidates):
+    """First loaded (namespace, name, function) from (namespace, name) candidates, or None."""
+    import vapoursynth as vs
+    for namespace, name in candidates:
+        function = getattr(getattr(vs.core, namespace, None), name, None)
+        if function is not None:
+            return namespace, name, function
+    return None
+
+
+def deband_params(level, track):
+    """Threshold for a --deband level (vszip 8-bit scale). PQ/HLG gets half the threshold."""
+    hdr = is_hdr(track)
+    thr = DEBAND_PRESETS[level]
+    if hdr:
+        thr /= 2
+    return {"level": level, "thr": thr, "range": DEBAND_RANGE, "hdr": hdr}
+
+
+def apply_deband(clip, level, track, color):
+    """Grain-free deband on a PROGRESSIVE clip, before the 10-bit dither.
+
+    vszip takes 16-bit int and float32 clips, GRAY included, and keeps the format.
+    neo_f3kdb takes 16-bit YUV only, so float32 and GRAY clips are converted first (undithered).
+    """
+    import vapoursynth as vs
+    core = vs.core
+    params = deband_params(level, track)
+    backend = find_backend(DEBAND_BACKENDS)
+    if backend is None:
+        raise RuntimeError("--deband needs the vszip plugin (or neo_f3kdb on VapourSynth before R81)")
+    if params["hdr"]:
+        print(
+            f"    - NOTE: HDR (PQ/HLG) source: --deband {level} thresholds halved "
+            f"({DEBAND_PRESETS[level]:g} -> {params['thr']:g}) to keep dark PQ/HLG gradients intact."
+        )
+    namespace, name, deband = backend
+    keep_tv = zimg_range(color) != "full"
+    thr = params["thr"]
+    # grain stays 0: baked-in grain bloats the CRF 0 intermediate and fights
+    # downstream film grain synthesis. The only dither is the final 10-bit one.
+    if namespace == "vszip":
+        out = deband(
+            clip,
+            range=params["range"],
+            thr=[thr, thr, thr],
+            grain=[0.0, 0.0],
+            sample_mode=2,
+            keep_tv_range=keep_tv,
+        )
+        params["label"] = f"{namespace}.{name} {clip.format.name}, thr={thr:g}"
+    else:
+        fmt = clip.format
+        if fmt.color_family == vs.GRAY:
+            print(f"    - Converting progressive {fmt.name} -> YUV420P16 (neo_f3kdb needs YUV)")
+            rng = zimg_range(color)
+            clip = core.resize.Spline36(
+                clip, format=vs.YUV420P16, dither_type="none", range_in_s=rng, range_s=rng,
+            )
+        elif fmt.sample_type == vs.FLOAT:
+            target = fmt.replace(bits_per_sample=16, sample_type=vs.INTEGER)
+            clip = core.resize.Point(clip, format=target.id, dither_type="none")
+        thr14 = round(thr * DEBAND_NEO_SCALE)
+        out = deband(
+            clip,
+            range=params["range"],
+            y=thr14, cb=thr14, cr=thr14,
+            grainy=0, grainc=0,
+            sample_mode=2,
+            keep_tv_range=keep_tv,
+            output_depth=16,
+        )
+        params["label"] = f"{namespace}.{name} {clip.format.name}, y/cb/cr={thr14}"
+    params["label"] += f", range={params['range']}, grain=0"
+    return out, params
+
+
 def _finalize_yuv420p10(clip, color):
     """Convert progressive 16-bit clip to yuv420p10le with error-diffusion dithering."""
     import vapoursynth as vs
@@ -1829,6 +1930,8 @@ def _finalize_yuv420p10(clip, color):
     if fmt.color_family == vs.YUV and fmt.subsampling_w == 1 and fmt.subsampling_h == 1:
         return core.resize.Point(clip, format=vs.YUV420P10, dither_type="error_diffusion")
     kwargs = {"format": vs.YUV420P10, "dither_type": "error_diffusion"}
+    if fmt.color_family == vs.GRAY:
+        kwargs["range_in_s"] = kwargs["range_s"] = zimg_range(color)
     cloc = (color or {}).get("names", {}).get("chroma_location")
     if cloc in CHROMA_LOC_INFO:
         kwargs["chromaloc_s"] = CHROMA_LOC_INFO[cloc][2]
@@ -2373,7 +2476,7 @@ def container_duration(identify):
 
 # --- Probe-only command (--probe) ---
 
-def probe_single_file(file_path, field_order_opt, source_pref):
+def probe_single_file(file_path, field_order_opt, source_pref, deband=None):
     """Inspect a file and print its scan type, field order, cadence analysis, and recommended mode."""
     print(f"Probing: {file_path}")
     media_info = mediainfo_json(file_path)
@@ -2445,6 +2548,12 @@ def probe_single_file(file_path, field_order_opt, source_pref):
         out_fps = "unchanged (skipped)"
     print(f"  Diagnosis:   {kind}")
     print(f"  Recommended: --mode {mode} -> {out_fps}")
+    if deband and mode == "skip":
+        print(f"  Deband:      not applied (file is skipped; {DEBAND_SKIP_HINT})")
+    elif deband:
+        db = deband_params(deband, track)
+        hdr_note = ", halved for HDR" if db["hdr"] else ""
+        print(f"  Deband:      {db['level']} after deinterlace (thr={db['thr']:g} on the 8-bit scale{hdr_note}, grain=0)")
     print(f"  Reason:      {reason}")
 
 
@@ -2543,6 +2652,8 @@ def process_file(file_path, opts, threads):
 
         if chosen_mode == "skip":
             print("    - Source is already progressive; skipping without re-encoding.")
+            if opts.deband:
+                print(f"    - NOTE: --deband was not applied ({DEBAND_SKIP_HINT}).")
             DIR_SKIPPED.mkdir(exist_ok=True, parents=True)
             skip_dest = DIR_SKIPPED / file_path.name
             safe_move(file_path, skip_dest)
@@ -2583,6 +2694,10 @@ def process_file(file_path, opts, threads):
             prog16 = build_qtgmc(work16, tff=tff, preset=opts.preset, fps_divisor=fps_div)
         else:
             raise RuntimeError(f"unsupported mode: {chosen_mode}")
+
+        if opts.deband:
+            prog16, db = apply_deband(prog16, opts.deband, track, color)
+            print(f"    - Deband ({db['level']}, progressive): {db['label']}")
 
         out = _finalize_yuv420p10(prog16, color)
         print(
@@ -2676,17 +2791,38 @@ def loaded_plugin_namespaces():
     return {plugin.namespace for plugin in vs.core.plugins()}
 
 
-def required_plugins_for(mode, preset):
+def required_plugins_for(mode, preset, deband=None):
     """Return list of (namespace, package, desc) needed for the chosen mode and preset."""
     req = list(CORE_PLUGINS)
     if QTGMC_PRESETS[preset]["edi_mode"] == "eedi3+nnedi3":
         req.append(EEDI3_PLUGIN)
     if mode in ("auto", "ivtc", "fieldmatch"):
         req.append(VIVTC_PLUGIN)
+    if deband:
+        req.append(VSZIP_PLUGIN)
     return req
 
 
-def plugin_setup_lines(missing, need_source, path_file=PLUGIN_PATH_FILE):
+def missing_plugins(required, loaded, deband):
+    """Entries of `required` that cannot run. A loaded neo_f3kdb stands in for vszip."""
+    if loaded is None:
+        return list(required)
+    unmet = bool(deband) and find_backend(DEBAND_BACKENDS) is None
+    return [item for item in required if (unmet if item == VSZIP_PLUGIN else item[0] not in loaded)]
+
+
+def vszip_setup_lines(loaded):
+    """Notes for --deband, whose primary plugin is vszip."""
+    lines = []
+    if loaded and VSZIP_PLUGIN[0] in loaded:
+        lines.append("vszip is loaded, but this version lacks a needed filter. Update it to 24.0.0 or later.")
+    lines.append("With a pip-installed VapourSynth: pip install vapoursynth-vszip")
+    lines.append("Arch ships VapourSynth R81, which only loads API 4 plugins. vszip is API 4.")
+    lines.append("neo_f3kdb also works, but is API 3: VapourSynth before R81 only.")
+    return lines
+
+
+def plugin_setup_lines(missing, need_source, loaded=None, path_file=PLUGIN_PATH_FILE):
     lines = ["Required VapourSynth plugin(s) not loaded:"]
     pkgs = []
     if need_source:
@@ -2705,6 +2841,11 @@ def plugin_setup_lines(missing, need_source, path_file=PLUGIN_PATH_FILE):
             lines.append("  # GCC 16+ needs -include cfloat for eedi3m (upstream missing <cfloat>):")
             lines.append("  paru -G vapoursynth-plugin-eedi3m-git")
             lines.append('  cd vapoursynth-plugin-eedi3m-git && makepkg -si --cleanbuild "CXXFLAGS+= -include cfloat"')
+    if VSZIP_PLUGIN in missing:
+        lines.append("")
+        lines.extend(vszip_setup_lines(loaded))
+        if pkgs == [VSZIP_PLUGIN[1]]:
+            return lines  # vszip installs into VapourSynth's own plugin folder, no path needed
     if not path_file.is_file():
         lines.append("")
         lines.append("VapourSynth is not looking in /usr/lib/vapoursynth (where AUR plugins & ffms2 install).")
@@ -2717,14 +2858,13 @@ def plugin_setup_lines(missing, need_source, path_file=PLUGIN_PATH_FILE):
     return lines
 
 
-def check_environment(mode, preset, source_pref, report_only=False):
+def check_environment(mode, preset, source_pref, report_only=False, deband=None):
     tool_missing = [tool for tool in REQUIRED_TOOLS if shutil.which(tool) is None]
     loaded = loaded_plugin_namespaces()
-    req = required_plugins_for(mode, preset)
+    req = required_plugins_for(mode, preset, deband)
 
     if loaded is None:
         need_source = True
-        plugin_missing = list(req)
     else:
         if source_pref == "bestsource":
             need_source = "bs" not in loaded
@@ -2732,7 +2872,7 @@ def check_environment(mode, preset, source_pref, report_only=False):
             need_source = "ffms2" not in loaded
         else:
             need_source = ("bs" not in loaded) and ("ffms2" not in loaded)
-        plugin_missing = [item for item in req if item[0] not in loaded]
+    plugin_missing = missing_plugins(req, loaded, deband)
 
     if not report_only:
         if tool_missing:
@@ -2740,7 +2880,7 @@ def check_environment(mode, preset, source_pref, report_only=False):
         if loaded is None:
             sys.exit("Required Python package 'vapoursynth' is not installed.")
         if need_source or plugin_missing:
-            for line in plugin_setup_lines(plugin_missing, need_source):
+            for line in plugin_setup_lines(plugin_missing, need_source, loaded):
                 print(line)
             sys.exit(1)
         return
@@ -2760,17 +2900,15 @@ def check_environment(mode, preset, source_pref, report_only=False):
         print(f"  {state:7} {ns:9} ({pkg}) — {desc}")
 
     print("Processing plugins:")
-    all_check = list(CORE_PLUGINS) + [EEDI3_PLUGIN, VIVTC_PLUGIN]
-    req_ns = {ns for ns, _, _ in req}
+    all_check = list(CORE_PLUGINS) + [EEDI3_PLUGIN, VIVTC_PLUGIN, VSZIP_PLUGIN]
+    missing_ns = {ns for ns, _, _ in plugin_missing}
     for ns, pkg, desc in all_check:
         present = loaded is not None and ns in loaded
-        if present:
-            state = "OK"
-        elif ns in req_ns:
-            state = "MISSING"
-        else:
-            state = "opt"
+        state = "MISSING" if ns in missing_ns else ("OK" if present else "opt")
         print(f"  {state:7} {ns:9} ({pkg}) — {desc}")
+    for ns, flag in LEGACY_PLUGINS:
+        if loaded is not None and ns in loaded:
+            print(f"  OK      {ns:9} — legacy fallback for {flag}")
 
     misc_present = loaded is not None and "misc" in loaded
     misc_state = "OK" if misc_present else "opt"
@@ -2798,7 +2936,7 @@ def check_environment(mode, preset, source_pref, report_only=False):
         print("Required Python package 'vapoursynth' is not installed.")
     elif need_source or plugin_missing:
         print("")
-        for line in plugin_setup_lines(plugin_missing, need_source):
+        for line in plugin_setup_lines(plugin_missing, need_source, loaded):
             print(line)
     if tool_missing:
         print(f"Missing required tools: {', '.join(tool_missing)}")
@@ -2812,7 +2950,7 @@ def main(opts):
     plan = cpu_plan(opts.reserve_threads)
     threads = apply_cpu_plan(plan)
 
-    check_environment(opts.mode, opts.preset, opts.source)
+    check_environment(opts.mode, opts.preset, opts.source, deband=opts.deband)
 
     current_dir = Path(".")
     if not list_source_mkvs(current_dir):
@@ -2822,8 +2960,9 @@ def main(opts):
         folder.mkdir(exist_ok=True, parents=True)
 
     rate_info = "single-rate" if opts.single_rate else "double-rate"
+    deband_info = f"deband={opts.deband}, " if opts.deband else ""
     print(
-        f"deinterlace: mode={opts.mode}, preset={opts.preset}, qtgmc={rate_info}, "
+        f"deinterlace: mode={opts.mode}, preset={opts.preset}, qtgmc={rate_info}, {deband_info}"
         f"field-order={opts.field_order}, CPU affinity {affinity_log_line(plan)} ({threads} threads)"
     )
 
@@ -2926,6 +3065,13 @@ QTGMC presets (--preset):
   slow                 NNEDI3, SourceMatch=1, TR2=1.
   medium               NNEDI3, no SourceMatch, TR2=1.
 
+Deband (--deband low|medium|high, default off):
+  Grain-free 16-bit pass on the progressive result, before the final dither.
+  Thresholds are halved for HDR. Needs the optional AUR package
+  vapoursynth-plugin-vszip (neo_f3kdb is accepted on VapourSynth before R81).
+  If mdegrain.py runs next, deband there instead, so the denoiser sees the
+  untouched source.
+
 Folders (created in the current folder, matching mdegrain.py / xav_automation.py):
   completed/   finished progressive CFR yuv420p10le MKVs
   original/    untouched sources
@@ -2960,7 +3106,10 @@ examples:
       force maximum-quality double-rate QTGMC (59.94p / 50p)
 
   deinterlace.py --mode qtgmc --single-rate
-      force single-rate QTGMC (29.97p / 25p)""",
+      force single-rate QTGMC (29.97p / 25p)
+
+  deinterlace.py --deband low
+      auto IVTC/QTGMC plus light debanding of the progressive result""",
     )
     parser.add_argument(
         "--mode", choices=VALID_MODES, default=DEFAULT_MODE,
@@ -2997,6 +3146,13 @@ examples:
     parser.add_argument(
         "--mi", type=int, default=80, metavar="N",
         help="vivtc.VFM combed pixel block threshold (default: 80).",
+    )
+    parser.add_argument(
+        "--deband", choices=tuple(DEBAND_PRESETS), default=None,
+        help=(
+            "Grain-free deband after deinterlacing, before the final 10-bit dither "
+            "(default: off; needs the optional vszip plugin)."
+        ),
     )
     parser.add_argument(
         "--reserve-threads", type=int, default=RESERVED_THREADS, metavar="N",
@@ -3037,7 +3193,7 @@ if __name__ == "__main__":
 
     if args.check:
         print(f"CPU plan: {affinity_log_line(cpu_plan(args.reserve_threads))}")
-        check_environment(args.mode, args.preset, args.source, report_only=True)
+        check_environment(args.mode, args.preset, args.source, report_only=True, deband=args.deband)
         sys.exit(0)
 
     if args.probe is not None:
@@ -3054,7 +3210,7 @@ if __name__ == "__main__":
             if not target.is_file():
                 print(f"ERROR: file not found: {target}", file=sys.stderr)
                 sys.exit(1)
-            probe_single_file(target, args.field_order, args.source)
+            probe_single_file(target, args.field_order, args.source, deband=args.deband)
         sys.exit(0)
 
     main(args)
