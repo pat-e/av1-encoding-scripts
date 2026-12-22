@@ -1,128 +1,81 @@
-# Advanced Crop Detection Script
+# Crop detection for video encoding
 
-`cropdetect.py` recommends a **safe** FFmpeg crop for 8-bit, 10-bit, and 12-bit SDR/HDR sources. Several different “this frame does not match the movie” problems are **not** the same:
+`cropdetect.py` recommends a single FFmpeg crop for a video. It looks for changes in the active picture, including short IMAX, 4:3 and open-matte inserts. If the combined picture needs the full frame, the script recommends leaving it intact.
 
-| What you see | Why cropdetect lies | What this script does |
-| :--- | :--- | :--- |
-| Opening **logo** | Different AR for a few seconds at the start | Ignore the first 5% of the file |
-| Scrolling **credits** | Huge black field, small text column → a **tighter** window than the movie. Applying that crop cuts too much off the picture. (Some credits instead use more of the 16:9 frame and would *block* a 2.39 crop.) | Ignore the last 5% of the file |
-| **Too-dark scene** | cropdetect treats dark picture as extra bars → **too-small** frame | Skip samples whose normalized 8-bit **full-frame YAVG** is below 16; minor tighter dark-edge clusters contained inside the majority crop do not trigger mixed-AR warnings |
-| **Dirt / reel flakes** | A bright speck in the letterbox makes cropdetect report a **larger** frame. One speck does not move the average luma of that bar | Measure normalized 8-bit YAVG of the strips the majority crop would throw away. If it stays near the majority-letterbox baseline, ignore the expansion. Also ignore ARs shorter than `--min-insert` (6s) |
-| **Artistic AR change** (Fallout 4:3 flashback, IMAX, open matte) | Real picture in a different shape, for **seconds**. Those “bars” are full of picture, so bar YAVG **jumps** vs earlier/later letterboxed frames | Keep it. Outer box so those scenes are not cut. For 2.39 + 4:3 in 1920×1080 that box is usually the full frame (no crop) |
+## Installation and usage
 
-A 5% “majority of the whole movie” threshold would throw away a 10-second flashback in a 45-minute episode. Dirt is filtered by **bar luma** (speck vs picture) and **duration**, not by percent of the file. `-sct 5` is only a **Primary** label in the report.
+The standalone script uses Python 3 and the `ffmpeg` and `ffprobe` executables. On Arch Linux, install them with `sudo pacman -S --needed python ffmpeg`. No Python packages or GPU are required.
+
+From this directory, run any of the following commands.
+
+```bash
+python3 cropdetect.py "Alien: Romulus.mkv"
+python3 cropdetect.py --reserve-threads 2 --scan seek movie.mkv
+python3 cropdetect.py --interval 5 --min-insert 4 --debug movie.mkv
+python3 cropdetect.py -- -clip.mkv
+```
+
+For example, a 1920×1080 source with 140 black lines above and below the picture gives this recommendation.
+
+```text
+The detected crop has a display aspect ratio near 'Widescreen (Scope)'.
+Recommended crop filter: -vf crop=1920:800:0:140
+```
+
+FFmpeg takes `width:height:left:top`. The script only reports a filter. Check the result before encoding, especially when the film changes shape between keyframes or during the opening or closing credits.
 
 ## How it works
 
-1. **Probe**: `ffprobe` reads duration, resolution, codec, pixel format, and stream index. Attached cover-art streams (`attached_pic`) are skipped so a poster is not mistaken for the movie.
-2. **Fast parallel scan**:
-   - **Keyframe mode (default for inter-frame files ≤ 20 GiB)**: splits the video into parallel chunks and runs FFmpeg with `-skip_frame nokey`, decoding **every keyframe** in one pass (typically **3–5 seconds** for a 2-hour movie). Because encoders place keyframes on scene cuts, short artistic inserts are caught without thousands of separate FFmpeg spawns.
-   - **Seek mode (automatic for > 20 GiB remuxes / intra-only codecs, or when `--interval` is set)**: uses fast keyframe-seeking (`-noaccurate_seek`) across parallel workers, with an optional gap-fill pass when the grid spacing exceeds half of `--min-insert`.
-   - `cropdetect` uses FFmpeg's normalized `24/255` limit (`limit=0.0941176:round=4:reset=1:skip=0`), so 8-bit, 10-bit (where TV black is Y=64), and 12-bit sources all detect bars accurately.
-3. **Dark-scene luma gate**: Full-frame luma is measured via `signalstats` on a downscaled 8-bit full-range gray copy (`0` = black, `255` = white) with `metadata=mode=print`. Frames below `--luma-min` (default 16) are skipped.
-4. **Cluster**: Similar crops are grouped by **position and size** (not just top-left), so 2.39 letterbox and 4:3 pillarbox stay distinct. Each cluster is represented by its modal crop (`center`) so a single noisy frame within the tolerance bucket cannot poison snapping.
-5. **Opening / credits**: Clusters that exist **only** in the first/last 5% do not vote.
-6. **Duration vs dirt**: A cluster in the body must cover at least `--min-insert` seconds (default 6s). Minor tighter clusters strictly contained inside the majority crop (dark edges on night scenes) are absorbed rather than triggering false mixed-AR warnings.
-7. **Bar-strip luma (the flake vs flashback test)**: If another cluster would *grow* the frame beyond the majority crop, the script measures normalized 8-bit YAVG of the expanded bar strips and compares that to the majority-letterbox baseline. A speck barely moves YAVG; a 4:3 / IMAX insert fills those strips with picture and YAVG jumps by `--bar-delta` (default 12).
-8. **Recommend**:
-   - One sustained in-body ratio → snap to a known AR (if close) and print `-vf crop=w:h:x:y`.
-   - Several sustained in-body ratios → mixed AR. Outer bounding box (never the tighter credit-like window).
-   - Full-frame box, tiny crop (`--min_crop`), or nothing usable → do not crop.
+1. **Select the movie.** One JSON probe reads duration and video metadata. The script uses the first video stream after skipping attached cover art, even when a later stream is marked as default. It prefers the video duration (including the Matroska `DURATION` tag) and uses the container duration as a fallback and upper bound. A quarter-turn rotation swaps the decoded dimensions and inverts the sample aspect ratio (SAR).
+2. **Sample frames.** Auto mode scans keyframes in parallel chunks for inter-frame sources up to 20 GiB. It uses fast keyframe seeks for larger files and intra-only codecs. Repeated seeks to the same frame count once. Duration estimates use the spacing between actual timestamps, capped at 12 seconds per sample. Seek verification fills gaps with accurate seeks spaced at most half the minimum insert duration apart. Both scan modes use accurate seeks to check uncertain insert boundaries.
+3. **Handle short clips.** Short clips (up to 15 seconds) and sparse keyframe scans use accurate interior seeks. Clips shorter than 15 seconds have no excluded opening or closing region. The effective minimum insert duration is capped at half the usable body duration, with a one-second floor on that cap.
+4. **Find the majority picture.** FFmpeg uses `cropdetect=limit=0.0941176:round=2:reset=1:skip=0`. The normalized threshold scales with bit depth. A small full-range gray copy supplies 8-bit average luma (YAVG). Bright body samples establish the majority crop. Dark samples below `--luma-min` rejoin the analysis if their picture expands beyond that crop. This protects dark inserts while excluding false tight detections in shadows.
+5. **Verify expansions.** Each changed side is checked only where the candidate adds picture. For example, a centered change from 640×268 to 640×288 adds two 10-line strips. Accurate seeks measure those same strips on the candidate and on majority frames. Each strip has a cached median baseline. A frame passes if any strip rises by at least `--bar-delta`. A single hit gets extra probes on either side. An expansion passes with at least half the valid checks (minimum two) or passing samples covering the minimum duration. Inconclusive measurements cannot vote to remove picture.
+6. **Combine the picture areas.** Each kept cluster contributes its most common crop. For each side, the detector combines the duration of all variants that extend that edge. It keeps the outermost extent when at least two distinct body samples cover the effective minimum duration. A lone hit needs separate bar-luma confirmation. A sustained 1920×816 scene therefore survives even when grouped with 1920×800. The outer box covers all retained areas. Tiny crops, full-frame results and insufficient usable evidence produce no filter.
 
-Snapping only runs when the detection is clearly letterboxed (width ≈ full frame) or pillarboxed (height ≈ full frame). Dimensions round **up** to a multiple of 4; offsets stay even. If snapping would make the box smaller than the detected picture, the snap is cancelled (`Custom AR (Near …)`). Asymmetric bars keep their original offset.
+### Pixel alignment and aspect labels
 
-### Known aspect ratios (3% relative tolerance)
+The detector uses raw picture edges when available. It rounds the left and top edges down and the right and bottom edges up to even coordinates for 4:2:0. If that box cannot fit inside the source, the script skips the crop. A picture 806 lines high starting at row 138 stays 806 lines high. Starting instead at row 137 requires 808 lines at row 136 to include the whole picture.
 
-| Name | Ratio |
-| :--- | :--- |
+Known ratios are **labels only**. The script compares the display ratio `width × SAR / height` with the following ratios using a 3% relative tolerance. It never grows a rectangle to match a nominal aspect ratio or adds black lines for that purpose.
+
+| Label | Ratio |
+| --- | --- |
 | HDTV | 16:9 |
 | Widescreen (Scope) | 2.39 |
 | Widescreen (CinemaScope) | 2.35 |
 | Widescreen (Flat) | 1.85 |
-| IMAX Digital | 1.90:1 |
+| IMAX Digital | 1.90 |
 | Fullscreen | 4:3 |
-| IMAX 70mm | 1.43:1 |
+| IMAX 70mm | 1.43 |
 
-## Key Features
+## Options
 
-- **Fast parallel keyframe scan:** Decodes every keyframe in parallel chunks (`-skip_frame nokey`) — a full 2-hour 10-bit movie finishes in a few seconds instead of spawning thousands of FFmpeg processes.
-- **Bit-depth safe (8/10/12-bit SDR & HDR):** Uses normalized `cropdetect` limit (`24/255`) and normalized 8-bit gray luma so 10-bit limited-range black bars (Y=64) work identically to 8-bit.
-- **Large-file / remux safe:** Automatically switches to fast `-noaccurate_seek` sampling for files > 20 GiB or intra-only codecs so huge UHD remuxes don't read tens of gigabytes sequentially.
-- **Logos / credits skipped** at the first and last 5% (configurable).
-- **Too-dark scenes skipped** so cropdetect cannot false-tighten (normalized full-frame YAVG, default 16).
-- **Letterbox flakes ignored** when bar-strip luma stays near the majority baseline (a speck, not picture).
-- **Brief dirt ignored** unless a different AR lasts `--min-insert` seconds (default 6).
-- **Artistic inserts kept:** 4:3 flashback, IMAX, open matte → bar luma jumps, outer box, even at a small % of runtime.
-- **`--min_crop`:** No recommendation unless at least one side is ≥ 10 px (default).
-- **Cover-art safe:** Resolution and stream index come from the first real video stream.
+| Option | Default | Effect |
+| --- | --- | --- |
+| `-n`, `--num_workers` | Automatic | Explicit positive number of parallel FFmpeg workers. Overrides automatic sizing. |
+| `--reserve-threads` | 0 | Subtract this many logical CPUs before halving the available count. At least one worker runs. CPU affinity from `taskset` is respected. |
+| `--scan` | `auto` | Choose `auto`, `keyframes` or `seek`. |
+| `--interval` | Automatic | Set the initial seek grid interval in seconds and select seek mode. |
+| `--min-insert` | 6 | Minimum duration in seconds for a sustained alternate picture. |
+| `--edge` | 0.05 | Fraction excluded at each end for logos and credits. Must be at least zero and below 0.5. |
+| `-sct`, `--significant_crop_threshold` | 5 | Percentage for the Primary label in mixed-ratio reports. Tighter crops below this threshold do not trigger a mixed-ratio warning. The threshold does not affect the crop. |
+| `-mc`, `--min_crop` | 10 | Minimum pixels to remove on at least one side. |
+| `--luma-min` | 16 | Minimum full-frame YAVG for establishing the majority picture. |
+| `--bar-delta` | 12 | Required increase in strip YAVG over the majority baseline. |
+| `--no-verify` | Off | Skip optional seek gap filling and boundary checks. Single-frame fallback and bar verification remain enabled. |
+| `--debug` | Off | Show sample counts, cluster centers and bar measurements. |
 
-## Prerequisites
+On a 32-thread system, the standalone default is 16 workers. Reserving two threads gives 15. Each FFmpeg analysis process limits decoder and filter threading.
 
-- **Python 3**
-- **FFmpeg**: Both `ffmpeg` and `ffprobe` must be installed and in your system's `PATH`.
+## Failure handling
 
-## Installation
+A completed analysis exits with status 0, including when all samples are too dark or no black bars are detected. These outcomes have separate messages. A missing executable exits with status 1. Invalid arguments, a failed metadata probe, or failed analysis exit with status 2. Ctrl+C stops active FFmpeg jobs, cancels queued work and exits with status 130.
 
-The script starts with `#!/usr/bin/env python3`. Copy it into your `bin` folder (or run it from this directory) and invoke it by name.
+The probe timeout is 30 seconds. A keyframe chunk has 300 seconds and an individual seek or bar check has 60 seconds. Failed FFmpeg jobs are retried once. A failed scan, missing required coverage or a complete failure of a bar measurement group stops the recommendation and reports the error. A successful but empty keyframe window triggers accurate resampling. Empty seeks can occur when audio outlasts video. They are skipped, and the analysis fails if the entire seek grid yields no frames. Partial bar failures leave uncertain expansions intact.
 
-## Usage
+## Encoder integration
 
-```bash
-cropdetect.py "path/to/your/video.mkv"
-```
+[`svt_opus_encoder.py`](../svt_opus_encoder.py) and [`aom_opus_encoder.py`](../aom_opus_encoder.py) each embed a standalone copy behind `--autocrop`. Their worker calculations honor the encoder's `--reserve-threads`. They warn and continue without cropping on analysis errors, rotated sources or unsafe intermediate geometry. The crop is checked against the prepared video before emitting VapourSynth `CropAbs`.
 
-From this folder, same thing:
-
-```bash
-./cropdetect.py "path/to/your/video.mkv"
-```
-
-### Options
-
-- `-n, --num_workers`: Worker threads (default: half your CPU cores, minimum 1).
-- `--scan <auto|keyframes|seek>`: Sampling strategy (default: `auto`). `keyframes` scans every keyframe in parallel chunks; `seek` uses fast keyframe-seeking (`-noaccurate_seek`); `auto` uses `keyframes` for inter-frame files ≤ 20 GiB and `seek` for larger or intra-only files.
-- `--interval <seconds>`: Grid spacing for seek mode. Passing this switches to seek mode at that exact interval.
-- `--min-insert <seconds>`: How long a different AR must last in the **body** before it can veto the majority crop (default: `6`). Complements the bar-luma flake test; not a percent of the movie.
-- `--edge <frac>`: Ignore clusters that exist only in the first/last this fraction (default: `0.05` = logos and scrolling credits).
-- `-sct, --significant_crop_threshold`: Percentage for the **Primary** label in a mixed-AR report (default: `5.0`). Does **not** decide the crop.
-- `-mc, --min_crop`: Do not recommend a crop unless some side is at least this many pixels (default: `10`).
-- `--luma-min <YAVG>`: Skip frames with normalized 8-bit full-frame YAVG darker than this (default: `16`).
-- `--bar-delta <YAVG>`: How much brighter (0–255) the discarded strips must be vs the majority letterbox to count as picture (default: `12`).
-- `--no-verify`: Skip the gap-fill pass when running in seek mode.
-- `--debug`: Sample counts and cluster centers.
-
-## Example Output
-
-### Confident crop recommendation
-
-Single dominant AR in the body (for example 2.39 Scope on a 10-bit movie). Brief detections and the credit roll were ignored:
-
-```
-A single dominant aspect ratio was found in the body of the video.
-The detected crop snaps to the 'Widescreen (Scope)' aspect ratio.
-
-Recommended crop filter: -vf crop=1920:804:0:138
-```
-
-### Mixed aspect ratios (the Fallout case)
-
-2.39 for most of the episode, a ~10s 4:3 flashback in the body. That is longer than `--min-insert`, so it is not dirt, and bar-strip luma confirms picture in the bars. The outer box is the full 16:9 frame:
-
-```
-Mixed aspect ratios in the body of the video.
-The outer box around every in-body ratio is the full frame, so a single crop would cut an artistic insert (4:3 flashback, IMAX, open matte).
-
---- Detected Aspect Ratios (body) ---
-  - 'Widescreen (Scope)' (crop=1920:804:0:138) in 96.4% of samples, 0:12–47:02 (412 body hits, Primary)
-  - 'Fullscreen (4:3)' (crop=1440:1080:240:0) in 1.1% of samples, 18:32–18:41 (5 body hits, Minority / artistic AR)
-
-The safe crop matches the source resolution. No crop is needed.
-```
-
-If both ratios still share a smaller outer box (for example Scope + IMAX 1.90), you get a **safe** crop of that box, not the tighter majority ratio.
-
-## Integration with Other Scripts
-
-[`svt_opus_encoder.py`](../svt_opus_encoder.py) and [`aom_opus_encoder.py`](../aom_opus_encoder.py) embed this same crop detection logic behind `--autocrop` so each script stays self-contained. [`xav_automation.py`](../xav_automation.py) uses xav's native autocrop and does not call this tool.
-
-[`cropdetect_old.py`](cropdetect_old.py) is a legacy version kept in this folder only as a reference.
+[`xav_automation.py`](../xav_automation.py) uses xav's native autocrop. [`cropdetect_old.py`](cropdetect_old.py) is kept for reference.

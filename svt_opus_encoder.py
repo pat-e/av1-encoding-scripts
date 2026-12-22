@@ -53,7 +53,7 @@ import tempfile
 import threading
 import time
 from collections import Counter as _Counter_cropdetect
-from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor_cropdetect
+from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor_cropdetect, as_completed
 from datetime import datetime
 from pathlib import Path
 
@@ -3535,12 +3535,28 @@ def fonts_to_keep(source_file, work_dir=None):
 
 # --- CROPDETECT LOGIC FROM cropdetect/cropdetect.py ---
 
+# Normalized 0..1 limit (24/255 = FFmpeg's default) scales automatically to
+# 8-bit (24), 10-bit (96), and 12-bit (385) sources. Passing integer 24 breaks
+# 10-bit limited-range video where black bars sit at Y=64.
+# reset=1 recalculates per frame; skip=0 avoids skipping the first 2 frames.
 _CROPDETECT_LIMIT = 24.0 / 255.0
-_CROPDETECT_FILTER = f"cropdetect=limit={_CROPDETECT_LIMIT:.7f}:round=4:reset=1:skip=0"
+_CROPDETECT_FILTER = f"cropdetect=limit={_CROPDETECT_LIMIT:.7f}:round=2:reset=1:skip=0"
+
+# Full-frame YAVG on 8-bit full-range gray (0=black, 255=white).
+# Below this, cropdetect sees dark picture as bars (false tight crop).
 _CROPDETECT_LUMA_MIN = 16.0
+# Bar-strip YAVG must beat the majority-letterbox baseline by this much (0–255)
+# to count as real picture. A flake leaves bar YAVG almost unchanged.
 _CROPDETECT_BAR_DELTA = 12.0
+# Opening logos and scrolling end credits. Not used for artistic inserts in the body.
 _CROPDETECT_EDGE_FRAC = 0.05
+# A different AR must last at least this long in the body before it can veto the
+# majority crop. Dirt/flakes are 1–2 frames; a Fallout flashback is seconds.
 _CROPDETECT_MIN_INSERT = 6.0
+
+# Auto mode uses keyframe-only scanning (-skip_frame nokey) for files up to this
+# size when the codec is inter-frame; larger files (e.g. 50+ GB UHD remuxes over
+# HDD/NAS) fall back to fast keyframe-seeking so they don't read tens of GBs.
 _CROPDETECT_AUTO_KEYFRAME_MAX_BYTES = 20 * 1024 * 1024 * 1024  # 20 GiB
 _CROPDETECT_INTRA_ONLY_CODECS = frozenset({
     "prores", "dnxhd", "mjpeg", "ffv1", "rawvideo", "utvideo",
@@ -3549,10 +3565,13 @@ _CROPDETECT_INTRA_ONLY_CODECS = frozenset({
 _CROPDETECT_TARGET_AUTO_SEEKS = 360
 _CROPDETECT_MAX_KEYFRAME_SPAN = 12.0
 _CROPDETECT_MAX_BAR_LUMA_SAMPLES = 24
+
 _CROPDETECT_XY_TOL = 8
 _CROPDETECT_SIZE_TOL = 16
 _CROPDETECT_AR_TOLERANCE = 0.03
-_CROPDETECT_LINE_RE = re.compile(r"\bt:([0-9.-]+).*?\bcrop=(\d+):(\d+):(\d+):(\d+)")
+
+_CROPDETECT_LINE_RE = re.compile(r"\bt:([0-9.-]+).*?\bcrop=(-?\d+):(-?\d+):(\d+):(\d+)")
+_CROPDETECT_EDGES_RE = re.compile(r"\bx1:(\d+) x2:(\d+) y1:(\d+) y2:(\d+)")
 _CROPDETECT_YAVG_RE = re.compile(r"lavfi\.signalstats\.YAVG=([0-9.]+)")
 
 KNOWN_ASPECT_RATIOS = (
@@ -3566,14 +3585,6 @@ KNOWN_ASPECT_RATIOS = (
 )
 
 
-def _check_prerequisites_cropdetect():
-    for tool in ["ffmpeg", "ffprobe"]:
-        if not shutil.which(tool):
-            print(f"Error: '{tool}' command not found. Is it installed and in your PATH?")
-            return False
-    return True
-
-
 def _parse_crop_string_cropdetect(crop_str):
     try:
         _, values = crop_str.split("=")
@@ -3583,12 +3594,15 @@ def _parse_crop_string_cropdetect(crop_str):
         return None
 
 
-def _round_up_mod4_cropdetect(value):
-    return value if value % 4 == 0 else value + (4 - (value % 4))
+def _crop_to_string_cropdetect(rect):
+    return f"crop={rect['w']}:{rect['h']}:{rect['x']}:{rect['y']}"
 
 
-def _even_offset_cropdetect(value):
-    return value - 1 if value % 2 else value
+def _available_cpus_cropdetect():
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 2
 
 
 def _crops_similar_cropdetect(a, b, xy_tol=_CROPDETECT_XY_TOL, size_tol=_CROPDETECT_SIZE_TOL):
@@ -3601,6 +3615,7 @@ def _crops_similar_cropdetect(a, b, xy_tol=_CROPDETECT_XY_TOL, size_tol=_CROPDET
 
 
 def _crop_contained_in_cropdetect(inner, outer, margin=0):
+    """True if inner's picture lies fully inside outer (with optional px margin)."""
     return (
         inner["x"] >= outer["x"] - margin
         and inner["y"] >= outer["y"] - margin
@@ -3629,27 +3644,20 @@ def _pick_evenly_cropdetect(items, max_count):
 
 
 def _expanding_bar_regions_cropdetect(majority, candidate, video_w, video_h, min_side=2):
-    bars = []
-    top = majority["y"]
-    bottom = video_h - (majority["y"] + majority["h"])
-    left = majority["x"]
-    right = video_w - (majority["x"] + majority["w"])
-
-    if top >= min_side and (candidate is None or candidate["y"] < majority["y"]):
-        bars.append((video_w, top, 0, 0))
-    if bottom >= min_side and (
-        candidate is None
-        or (candidate["y"] + candidate["h"]) > (majority["y"] + majority["h"])
-    ):
-        bars.append((video_w, bottom, 0, majority["y"] + majority["h"]))
-    if left >= min_side and (candidate is None or candidate["x"] < majority["x"]):
-        bars.append((left, video_h, 0, 0))
-    if right >= min_side and (
-        candidate is None
-        or (candidate["x"] + candidate["w"]) > (majority["x"] + majority["w"])
-    ):
-        bars.append((right, video_h, majority["x"] + majority["w"], 0))
-    return bars
+    """Intersect the candidate picture with the four discarded margins."""
+    x, y = candidate["x"], candidate["y"]
+    right = min(video_w, x + candidate["w"])
+    bottom = min(video_h, y + candidate["h"])
+    mx, my = majority["x"], majority["y"]
+    mr, mb = mx + majority["w"], my + majority["h"]
+    strips = [
+        (x, y, right, min(my, bottom)),
+        (x, max(mb, y), right, bottom),
+        (x, max(y, my), min(mx, right), min(bottom, mb)),
+        (max(mr, x), max(y, my), right, min(bottom, mb)),
+    ]
+    return [(x2 - x1, y2 - y1, x1, y1) for x1, y1, x2, y2 in strips
+            if x2 - x1 >= min_side and y2 - y1 >= min_side]
 
 
 def _is_major_crop_cropdetect(crop_str, video_w, video_h, min_crop_size):
@@ -3675,21 +3683,20 @@ def _is_edge_timestamp_cropdetect(ts, duration, edge_frac):
     return ts < edge or ts > duration - edge
 
 
-def _sample_times_cropdetect(duration, interval, offset=0.0):
+def _sample_times_cropdetect(duration, interval):
     if duration <= 0:
         return [0.0]
     end = max(0.0, duration - 0.20)
     times = []
-    t = offset
+    t = 0.0
     while t <= end + 1e-9:
         times.append(round(t, 3))
         t += interval
-    if not times:
-        times = [min(offset, end)]
     return times
 
 
 def _parse_crop_and_luma_cropdetect(stderr_text, base_ts=0.0):
+    """Pair each cropdetect line with the matching signalstats YAVG line."""
     samples = []
     pending_crop = None
     pending_ts = None
@@ -3700,8 +3707,15 @@ def _parse_crop_and_luma_cropdetect(stderr_text, base_ts=0.0):
                 samples.append({"ts": pending_ts, "crop": pending_crop, "luma": None})
             raw_t = float(m_crop.group(1))
             w, h, x, y = map(int, m_crop.groups()[1:])
+            # Even round=2 can shrink a picture starting on an odd row.
+            # Keep raw edges until the final outward alignment.
+            edges = _CROPDETECT_EDGES_RE.search(line)
+            if edges:
+                x, right, y, bottom = map(int, edges.groups())
+                w, h = right - x + 1, bottom - y + 1
             pending_ts = max(0.0, base_ts + raw_t)
-            pending_crop = f"crop={w}:{h}:{x}:{y}"
+            # On solid black frames FFmpeg emits inverted bounds.
+            pending_crop = f"crop={w}:{h}:{x}:{y}" if w > 0 and h > 0 else ""
             continue
         if pending_crop is not None:
             m_yavg = _CROPDETECT_YAVG_RE.search(line)
@@ -3719,6 +3733,9 @@ def _parse_crop_and_luma_cropdetect(stderr_text, base_ts=0.0):
 
 
 def _build_sample_vf_cropdetect():
+    # cropdetect runs at full native resolution; signalstats runs on a tiny
+    # 8-bit full-range gray copy (0=black, 255=white) for speed and bit-depth
+    # independence across 8/10/12-bit SDR & HDR sources.
     return (
         f"{_CROPDETECT_FILTER},"
         "scale=w='min(iw,160)':h=-2:flags=fast_bilinear,"
@@ -3726,219 +3743,210 @@ def _build_sample_vf_cropdetect():
     )
 
 
-def _scan_keyframe_chunk_cropdetect(task_args):
-    start, length, input_file, video_stream_idx = task_args
-    ffmpeg_args = [
-        "ffmpeg", "-hide_banner", "-nostdin",
-        "-threads", "1",
-        "-skip_frame", "nokey",
-        "-ss", f"{start:.3f}",
-        "-t", f"{length:.3f}",
-        "-i", input_file,
-        "-map", f"0:{video_stream_idx}",
-        "-an", "-sn", "-dn",
-        "-vf", _build_sample_vf_cropdetect(),
-        "-f", "null", "-",
-    ]
-    result = subprocess.run(
-        ffmpeg_args,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if result.returncode != 0:
-        return []
+def _run_analysis_command_cropdetect(args, timeout, stop_event=None):
+    """Drain both pipes while allowing the pool to cancel an active seek."""
+    if stop_event is not None and stop_event.is_set():
+        raise RuntimeError("Analysis cancelled")
+    with subprocess.Popen(
+        args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace",
+    ) as proc:
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    raise RuntimeError("Analysis cancelled")
+                remaining = deadline - time.monotonic()
+                try:
+                    stdout, stderr = proc.communicate(
+                        timeout=min(remaining, 0.2) if stop_event is not None else remaining
+                    )
+                    break
+                except subprocess.TimeoutExpired as exc:
+                    if time.monotonic() >= deadline:
+                        detail = (exc.stderr or b"")[-500:].decode("utf-8", "replace")
+                        raise RuntimeError(f"{args[0]} timed out after {timeout}s: {detail}") from exc
+        except BaseException:
+            proc.kill()
+            proc.communicate()
+            raise
+        if proc.returncode:
+            raise RuntimeError(f"{args[0]} exited {proc.returncode}: {stderr.strip()[-500:]}")
+        return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+
+
+def _run_tasks_cropdetect(worker, tasks, num_workers, label, allow_partial=False):
+    """Retry once, keeping failed measurements distinct from dark frames."""
+    stop_event = threading.Event()
+
+    def attempt(task):
+        if stop_event.is_set():
+            return None
+        result = worker(task, stop_event)
+        if result["error"] and not stop_event.is_set():
+            result = worker(task, stop_event)
+        return result
+
+    workers = min(num_workers, len(tasks))
+    print(f"{label}: {len(tasks)} task(s) across {workers} worker(s)...")
+    results = []
+    pool = _ThreadPoolExecutor_cropdetect(max_workers=workers)
+    try:
+        futures = [pool.submit(attempt, task) for task in tasks]
+        for future in as_completed(futures):
+            result = future.result()
+            results.append(result)
+            if sys.stdout.isatty():
+                end = "\n" if len(results) == len(tasks) else ""
+                print(f"\r{label}: {len(results)}/{len(tasks)}", end=end, flush=True)
+            if result["error"] and not allow_partial:
+                raise RuntimeError(f"{label} at {result['ts']:.3f}s: {result['error']}")
+    finally:
+        stop_event.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+
+    failed = [r for r in results if r["error"]]
+    if failed:
+        first = failed[0]
+        message = f"{label}: {len(failed)} failed, at {first['ts']:.3f}s: {first['error']}"
+        if len(failed) == len(results):
+            raise RuntimeError(message)
+        print(f"Warning: {message}", file=sys.stderr)
+    return sorted(results, key=lambda r: r["ts"])
+
+
+def _read_crop_samples_cropdetect(args, start, timeout, stop_event):
+    result = _run_analysis_command_cropdetect(args, timeout, stop_event)
     samples = _parse_crop_and_luma_cropdetect(result.stderr, base_ts=start)
-    end = start + length
-    return [s for s in samples if s["ts"] <= end + 0.5]
+    if not samples and (not result.stderr.strip() or "Output file is empty" in result.stderr
+                        or re.search(r"frame=\s*0\s+fps=.*Lsize=", result.stderr)):
+        # A keyframe window can straddle a GOP. A seek can land beyond video EOF.
+        return []
+    if not samples or any(s["luma"] is None for s in samples):
+        raise RuntimeError(f"Missing FFmpeg crop or luma output: {result.stderr.strip()[-500:]}")
+    return samples
+
+
+def _scan_keyframe_chunk_cropdetect(task_args, stop_event):
+    start, length, input_file, video_stream_idx = task_args
+    args = [
+        "ffmpeg", "-hide_banner", "-nostdin",
+        "-threads", "1", "-filter_threads", "1", "-skip_frame", "nokey",
+        "-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", input_file,
+        "-map", f"0:{video_stream_idx}", "-an", "-sn", "-dn",
+        "-vf", _build_sample_vf_cropdetect(), "-f", "null", "-",
+    ]
+    try:
+        samples = _read_crop_samples_cropdetect(args, start, 300, stop_event)
+        samples = [s for s in samples if start <= s["ts"] <= start + length + 0.5]
+        return {"ts": start, "samples": samples, "error": None}
+    except (OSError, RuntimeError) as exc:
+        return {"ts": start, "samples": [], "error": str(exc)}
 
 
 def _run_keyframe_scan_cropdetect(input_file, duration, video_stream_idx, num_workers):
-    num_chunks = max(1, min(num_workers * 2, max(1, int(duration // 15))))
-    if duration < 30:
-        num_chunks = 1
-    chunk_len = duration / num_chunks
-    tasks = [
-        (round(i * chunk_len, 3), round(chunk_len, 3), input_file, video_stream_idx)
-        for i in range(num_chunks)
-    ]
-    workers = max(1, min(num_workers, len(tasks)))
-    raw_samples = []
-    with _ThreadPoolExecutor_cropdetect(max_workers=workers) as pool:
-        for chunk_samples in pool.map(_scan_keyframe_chunk_cropdetect, tasks):
-            raw_samples.extend(chunk_samples)
-    raw_samples.sort(key=lambda s: s["ts"])
-    deduped = []
-    seen = set()
-    for sample in raw_samples:
-        key = round(sample["ts"], 1)
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append(sample)
-    return deduped
-
-
-def _analyze_seek_sample_cropdetect(task_args):
-    seek_time, input_file, video_stream_idx = task_args
-    ffmpeg_args = [
-        "ffmpeg", "-hide_banner", "-nostdin",
-        "-threads", "1",
-        "-noaccurate_seek",
-        "-ss", f"{seek_time:.3f}",
-        "-i", input_file,
-        "-map", f"0:{video_stream_idx}",
-        "-frames:v", "1",
-        "-an", "-sn", "-dn",
-        "-vf", _build_sample_vf_cropdetect(),
-        "-f", "null", "-",
-    ]
-    result = subprocess.run(
-        ffmpeg_args,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if result.returncode != 0:
-        return {"ts": seek_time, "crop": None, "luma": None}
-    parsed = _parse_crop_and_luma_cropdetect(result.stderr, base_ts=seek_time)
-    if not parsed:
-        return {"ts": seek_time, "crop": None, "luma": None}
-    sample = parsed[-1]
-    sample["ts"] = seek_time
-    return sample
-
-
-def _run_seek_samples_cropdetect(input_file, times, video_stream_idx, num_workers):
-    if not times:
+    chunks = max(1, min(num_workers * 2, int(duration // 15)))
+    length = duration / chunks
+    tasks = [(round(i * length, 3), round(length, 3), input_file, video_stream_idx)
+             for i in range(chunks)]
+    results = _run_tasks_cropdetect(_scan_keyframe_chunk_cropdetect, tasks, num_workers, "Keyframe scan")
+    if any(not chunk["samples"] for chunk in results):
+        print("Empty keyframe window. Rechecking the entire video with accurate seeks.")
         return []
-    tasks = [(t, input_file, video_stream_idx) for t in times]
-    workers = max(1, min(num_workers, len(tasks)))
-    with _ThreadPoolExecutor_cropdetect(max_workers=workers) as pool:
-        results = list(pool.map(_analyze_seek_sample_cropdetect, tasks))
-    results.sort(key=lambda s: s["ts"])
-    return results
+    return _unique_samples_cropdetect([s for chunk in results for s in chunk["samples"]])
 
 
-def _attach_sample_durations_cropdetect(samples, duration, fixed_interval=None):
-    ordered = sorted(samples, key=lambda s: s["ts"])
-    if fixed_interval is not None:
-        for s in ordered:
-            s["dt"] = float(fixed_interval)
-        return ordered
-    n = len(ordered)
-    for i, s in enumerate(ordered):
-        if i + 1 < n:
-            span = max(0.1, ordered[i + 1]["ts"] - s["ts"])
-        else:
-            span = max(0.1, duration - s["ts"])
-        s["dt"] = min(span, _CROPDETECT_MAX_KEYFRAME_SPAN)
+def _analyze_seek_sample_cropdetect(task_args, stop_event):
+    seek_time, input_file, video_stream_idx = task_args[:3]
+    accurate = len(task_args) > 3 and task_args[3]
+    args = [
+        "ffmpeg", "-hide_banner", "-nostdin",
+        "-threads", "1", "-filter_threads", "1",
+        *([] if accurate else ["-noaccurate_seek"]),
+        "-ss", f"{seek_time:.3f}", "-i", input_file,
+        "-map", f"0:{video_stream_idx}", "-frames:v", "1", "-an", "-sn", "-dn",
+        "-vf", "trim=end_frame=1," + _build_sample_vf_cropdetect(), "-f", "null", "-",
+    ]
+    try:
+        samples = _read_crop_samples_cropdetect(args, seek_time, 60, stop_event)
+        if not samples:
+            return {"ts": seek_time, "empty": True, "error": None}
+        return {**samples[0], "error": None}
+    except (OSError, RuntimeError) as exc:
+        return {"ts": seek_time, "crop": None, "luma": None, "error": str(exc)}
+
+
+def _run_seek_samples_cropdetect(input_file, times, video_stream_idx, num_workers, label, accurate=False):
+    tasks = [(t, input_file, video_stream_idx, accurate) for t in times]
+    results = _run_tasks_cropdetect(_analyze_seek_sample_cropdetect, tasks, num_workers, label)
+    samples = [r for r in results if not r.get("empty")]
+    if len(samples) < len(results):
+        print(f"{label}: skipped {len(results) - len(samples)} empty video seek(s).")
+    return samples
+
+
+def _unique_samples_cropdetect(samples):
+    # Fast seeks can all land on the same preceding keyframe.
+    return sorted({round(s["ts"], 3): s for s in samples}.values(), key=lambda s: s["ts"])
+
+
+def _attach_sample_durations_cropdetect(samples, duration):
+    ordered = _unique_samples_cropdetect(samples)
+    for i, sample in enumerate(ordered):
+        end = ordered[i + 1]["ts"] if i + 1 < len(ordered) else duration
+        sample["dt"] = min(_CROPDETECT_MAX_KEYFRAME_SPAN, max(0.0, end - sample["ts"]))
     return ordered
 
 
-def _analyze_bar_luma_cropdetect(task_args):
-    seek_time, input_file, video_stream_idx, crops, accurate = task_args
-    if not crops:
-        return {"ts": seek_time, "bar_luma": None}
-    n = len(crops)
-    scale_chain = (
-        "scale=w='min(iw,160)':h='min(ih,160)':flags=fast_bilinear,"
-        "format=gray,signalstats,metadata=mode=print:key=lavfi.signalstats.YAVG"
-    )
-    if n == 1:
-        w, h, x, y = crops[0]
-        filter_args = ["-map", f"0:{video_stream_idx}", "-vf", f"crop={w}:{h}:{x}:{y},{scale_chain}"]
-    else:
-        labels = "".join(f"[s{i}]" for i in range(n))
-        parts = [f"[0:{video_stream_idx}]split={n}{labels}"]
-        maps = []
-        for i, (w, h, x, y) in enumerate(crops):
-            parts.append(f"[s{i}]crop={w}:{h}:{x}:{y},{scale_chain}[o{i}]")
-            maps.extend(["-map", f"[o{i}]"])
-        filter_args = ["-filter_complex", ";".join(parts), *maps]
-
-    seek_flags = [] if accurate else ["-noaccurate_seek"]
-    ffmpeg_args = [
+def _analyze_bar_luma_cropdetect(task_args, stop_event):
+    """Accurately seek once and measure each delta strip on that same frame."""
+    seek_time, input_file, video_stream_idx, crops = task_args
+    labels = "".join(f"[s{i}]" for i in range(len(crops)))
+    parts = [f"[0:{video_stream_idx}]trim=end_frame=1,split={len(crops)}{labels}"]
+    maps = []
+    for i, (w, h, x, y) in enumerate(crops):
+        parts.append(
+            f"[s{i}]crop={w}:{h}:{x}:{y}:exact=1,"
+            "scale=w='min(iw,160)':h='min(ih,160)':flags=fast_bilinear,"
+            f"format=gray,signalstats,metadata@bar{i}=mode=print:key=lavfi.signalstats.YAVG[o{i}]"
+        )
+        maps.extend(["-map", f"[o{i}]"])
+    args = [
         "ffmpeg", "-hide_banner", "-nostdin",
-        "-threads", "1",
-        *seek_flags,
-        "-ss", f"{seek_time:.3f}",
-        "-i", input_file,
-        "-frames:v", "1",
-        "-an", "-sn", "-dn",
-        *filter_args,
-        "-f", "null", "-",
+        "-threads", "1", "-filter_complex_threads", "1",
+        "-ss", f"{seek_time:.6f}", "-i", input_file,
+        "-filter_complex", ";".join(parts), *maps,
+        "-frames:v", "1", "-an", "-sn", "-dn", "-f", "null", "-",
     ]
-    result = subprocess.run(
-        ffmpeg_args,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if result.returncode != 0:
-        return {"ts": seek_time, "bar_luma": None}
-    yavgs = []
-    for raw in _CROPDETECT_YAVG_RE.findall(result.stderr):
-        try:
-            yavgs.append(float(raw))
-        except ValueError:
-            pass
-    return {"ts": seek_time, "bar_luma": max(yavgs) if yavgs else None}
+    try:
+        result = _run_analysis_command_cropdetect(args, 60, stop_event)
+        values = {
+            crops[int(i)]: float(value) for i, value in re.findall(
+                r"metadata@bar(\d+).*?lavfi\.signalstats\.YAVG=([0-9.]+)", result.stderr
+            )
+        }
+        if len(values) != len(crops):
+            raise RuntimeError(f"Incomplete bar luma output: {result.stderr.strip()[-500:]}")
+        return {"ts": seek_time, "bar_luma": values, "error": None}
+    except (OSError, RuntimeError) as exc:
+        return {"ts": seek_time, "bar_luma": None, "error": str(exc)}
 
 
-def _run_bar_luma_cropdetect(input_file, video_stream_idx, times, crops, num_workers, accurate=False):
-    if not times or not crops:
-        return []
-    tasks = [(t, input_file, video_stream_idx, crops, accurate) for t in times]
-    workers = max(1, min(num_workers, len(tasks)))
-    with _ThreadPoolExecutor_cropdetect(max_workers=workers) as pool:
-        return list(pool.map(_analyze_bar_luma_cropdetect, tasks))
+def _run_bar_luma_cropdetect(input_file, video_stream_idx, times, crops, num_workers, label):
+    tasks = [(t, input_file, video_stream_idx, crops) for t in times]
+    return _run_tasks_cropdetect(_analyze_bar_luma_cropdetect, tasks, num_workers, label, allow_partial=True)
 
 
-def _snap_to_known_ar_cropdetect(w, h, x, y, video_w, video_h, tolerance=_CROPDETECT_AR_TOLERANCE):
-    if h == 0:
-        return f"crop={w}:{h}:{x}:{y}", None
-    detected_ratio = w / h
-    best_match = None
-    smallest_diff = float("inf")
-    for ar in KNOWN_ASPECT_RATIOS:
-        diff = abs(detected_ratio - ar["ratio"])
-        if diff < smallest_diff:
-            smallest_diff = diff
-            best_match = ar
-    if not best_match or (smallest_diff / best_match["ratio"]) >= tolerance:
-        return f"crop={w}:{h}:{x}:{y}", None
-
-    ar_name = best_match["name"]
-    if abs(w - video_w) < 16:
-        new_h = _round_up_mod4_cropdetect(round(video_w / best_match["ratio"]))
-        if new_h < h:
-            new_h = _round_up_mod4_cropdetect(h)
-            ar_name = f"Custom AR (Near {best_match['name']})"
-        new_h = min(new_h, video_h)
-        new_y = y + round((h - new_h) / 2)
-        new_y = max(0, min(new_y, video_h - new_h))
-        new_y = max(0, _even_offset_cropdetect(new_y))
-        return f"crop={video_w}:{new_h}:0:{new_y}", ar_name
-
-    if abs(h - video_h) < 16:
-        new_w = _round_up_mod4_cropdetect(round(video_h * best_match["ratio"]))
-        if new_w < w:
-            new_w = _round_up_mod4_cropdetect(w)
-            ar_name = f"Custom AR (Near {best_match['name']})"
-        new_w = min(new_w, video_w)
-        new_x = x + round((w - new_w) / 2)
-        new_x = max(0, min(new_x, video_w - new_w))
-        new_x = max(0, _even_offset_cropdetect(new_x))
-        return f"crop={new_w}:{video_h}:{new_x}:0", ar_name
-
-    return f"crop={w}:{h}:{x}:{y}", None
+def _aspect_label_cropdetect(rect, sar):
+    ratio = rect["w"] * sar / rect["h"]
+    closest = min(KNOWN_ASPECT_RATIOS, key=lambda ar: abs(ratio - ar["ratio"]))
+    if abs(ratio / closest["ratio"] - 1) < _CROPDETECT_AR_TOLERANCE:
+        return closest["name"]
+    return None
 
 
 def _calculate_bounding_box_cropdetect(rects):
+    """Union of crop rectangles. Outer box never cuts into any member."""
     min_x = min_y = float("inf")
     max_x = max_y = float("-inf")
     valid = 0
@@ -3955,12 +3963,18 @@ def _calculate_bounding_box_cropdetect(rects):
     return f"crop={max_x - min_x}:{max_y - min_y}:{min_x}:{min_y}"
 
 
-def _cluster_samples_cropdetect(samples):
+def _cluster_samples_cropdetect(samples, first_center=None):
+    """Group similar crops by position and size so 2.39 and 4:3 stay apart.
+
+    Uses the cluster's modal `center` as its representative crop rather than the
+    max outlier across the tolerance bucket. Sustained variants are unioned later.
+    """
     remaining = list(samples)
     clusters = []
     while remaining:
         counts = _Counter_cropdetect(s["crop"] for s in remaining)
-        center_str, _ = counts.most_common(1)[0]
+        center_str = first_center or counts.most_common(1)[0][0]
+        first_center = None
         center = _parse_crop_string_cropdetect(center_str)
         members = []
         rest = []
@@ -3972,317 +3986,461 @@ def _cluster_samples_cropdetect(samples):
                 rest.append(sample)
         remaining = rest
         members.sort(key=lambda s: s["ts"])
+        timestamps = [s["ts"] for s in members]
         clusters.append({
             "center": center_str,
             "members": members,
-            "timestamps": [s["ts"] for s in members],
+            "timestamps": timestamps,
             "count": len(members),
         })
     clusters.sort(key=lambda c: c["count"], reverse=True)
     return clusters
 
 
-def _max_contiguous_run_cropdetect(body_members, max_gap):
-    if not body_members:
-        return 0.0
-    ordered = sorted(body_members, key=lambda s: s["ts"])
-    best = 0.0
-    run_dur = ordered[0].get("dt", 0.0)
-    prev_end = ordered[0]["ts"] + ordered[0].get("dt", 0.0)
-    for s in ordered[1:]:
-        if s["ts"] - prev_end <= max_gap:
-            run_dur += s.get("dt", 0.0)
-        else:
-            best = max(best, run_dur)
-            run_dur = s.get("dt", 0.0)
-        prev_end = s["ts"] + s.get("dt", 0.0)
-    return max(best, run_dur)
-
-
-def _classify_clusters_cropdetect(
-    clusters, duration, edge_frac, significant_crop_threshold, min_insert, seek_interval=None
-):
-    total = sum(c["count"] for c in clusters) or 1
-    needed_hits = max(2, math.ceil(min_insert / max(float(seek_interval), 1e-6))) if seek_interval else 1
-    max_gap = max(_CROPDETECT_MAX_KEYFRAME_SPAN, min_insert * 1.5)
-    if seek_interval:
-        max_gap = max(max_gap, seek_interval * 2.5)
-
-    body_clusters = []
+def _classify_clusters_cropdetect(clusters, duration, edge_frac, min_insert, majority_crop):
+    """Keep sustained body clusters and send isolated expansions for verification."""
+    total = sum(c["count"] for c in clusters)
+    body, edge_only, noise = [], [], []
+    maj = _parse_crop_string_cropdetect(majority_crop)
     for cluster in clusters:
-        body_members = [
-            m for m in cluster["members"]
-            if not _is_edge_timestamp_cropdetect(m["ts"], duration, edge_frac)
-        ]
-        body_ts = [m["ts"] for m in body_members]
-        body_dur = sum(m.get("dt", 0.0) for m in body_members)
-        longest_run = _max_contiguous_run_cropdetect(body_members, max_gap)
-        cluster["body_timestamps"] = body_ts
-        cluster["percentage"] = (cluster["count"] / total) * 100
-        if not body_ts:
+        members = [s for s in cluster["members"]
+                   if not _is_edge_timestamp_cropdetect(s["ts"], duration, edge_frac)]
+        cluster["body_members"] = members
+        cluster["body_timestamps"] = [s["ts"] for s in members]
+        cluster["percentage"] = cluster["count"] * 100 / total
+        cluster["body_duration"] = sum(s["dt"] for s in members)
+        if not members:
+            edge_only.append(cluster)
             continue
-        if seek_interval is not None:
-            sustained = len(body_ts) >= needed_hits and body_dur >= min_insert - 1e-6
+        cand = _parse_crop_string_cropdetect(cluster["center"])
+        expanding = not _crop_contained_in_cropdetect(cand, maj, margin=0)
+        if cluster["body_duration"] >= min_insert - 1e-6 or (expanding and len(members) == 1):
+            body.append(cluster)
         else:
-            sustained = (longest_run >= min_insert - 1e-6) or (
-                len(body_ts) >= 2 and body_dur >= min_insert - 1e-6
-            )
-        if sustained:
-            body_clusters.append(cluster)
-    return body_clusters
+            noise.append(cluster)
+    return body, edge_only, noise
+
+
+def _insert_boundary_times_cropdetect(clusters, samples, maj, min_insert, duration, edge_frac):
+    """Test whether a short expansion began between the preceding keyframes."""
+    previous = {b["ts"]: a["ts"] for a, b in zip(samples, samples[1:])}
+    times = set()
+    for cluster in clusters:
+        missing = min_insert - cluster["body_duration"]
+        if missing <= 1e-6 or _crop_contained_in_cropdetect(_parse_crop_string_cropdetect(cluster["center"]), maj, margin=0):
+            continue
+        # A cluster may contain several runs or fluctuate between similar crops.
+        stamps = set(cluster["body_timestamps"])
+        for start in stamps:
+            prev = previous.get(start, -1.0)
+            if prev in stamps:
+                continue
+            t = round(start - missing, 3)
+            if (prev < t < start and t >= 0 and not _is_edge_timestamp_cropdetect(t, duration, edge_frac)):
+                times.add(t)
+    return sorted(times)
 
 
 def _verify_expanding_clusters_cropdetect(
-    body_clusters,
-    input_file,
-    video_stream_idx,
-    video_w,
-    video_h,
-    duration,
-    num_workers,
-    bar_delta,
-    min_insert,
-    significant_crop_threshold,
-    debug=False,
+    body, noise, majority_crop, input_file, video_stream_idx, video_w, video_h,
+    duration, num_workers, bar_delta, min_insert, debug=False,
 ):
-    if len(body_clusters) <= 1:
-        return body_clusters
-    majority = max(body_clusters, key=lambda c: c["count"])
-    maj = _parse_crop_string_cropdetect(majority["center"])
-    if not maj:
-        return body_clusters
+    """Compare expansions with the same pixels on bright majority frames."""
+    majority = next((c for c in body if c["center"] == majority_crop), None)
+    if not majority:
+        return []
+    maj = _parse_crop_string_cropdetect(majority_crop)
 
-    expanding = []
+    def check_bars(members, bars, label, base_times, baselines):
+        missing = [bar for bar in bars if bar not in baselines]
+        if missing:
+            hits = _run_bar_luma_cropdetect(input_file, video_stream_idx, base_times, missing,
+                                num_workers, "Bar luma (baseline)")
+            valid = [h["bar_luma"] for h in hits if h["bar_luma"] is not None]
+            for bar in missing:
+                baselines[bar] = (_median_cropdetect([v[bar] for v in valid])
+                                  if len(valid) >= min(2, len(hits)) else None)
+        if any(baselines[bar] is None for bar in bars):
+            return None, None
+
+        checks = _pick_evenly_cropdetect(members, _CROPDETECT_MAX_BAR_LUMA_SAMPLES)
+        spans = {s["ts"]: s["dt"] for s in checks}
+        single_hit_probe = len(checks) == 1
+        if single_hit_probe:
+            # A seek may land anywhere inside the insert. Check both sides.
+            t0 = checks[0]["ts"]
+            for offset in (-0.45, 0.45):
+                t = round(t0 + offset * min_insert, 3)
+                if 0 <= t < duration - 0.2:
+                    spans[t] = 0.0
+
+        hits = _run_bar_luma_cropdetect(input_file, video_stream_idx, sorted(spans), bars,
+                            num_workers, f"Bar luma ({label})")
+        valid = [h for h in hits if h["bar_luma"] is not None]
+        picture = [h for h in valid if any(
+            h["bar_luma"][bar] >= baselines[bar] + bar_delta for bar in bars
+        )]
+        bar_median = _median_cropdetect([max(h["bar_luma"].values()) for h in valid])
+        # An isolated hit has no independent evidence for its estimated GOP duration.
+        passing_seconds = 0.0 if single_hit_probe else sum(spans[h["ts"]] for h in picture)
+        enough = len(picture) >= max(2, math.ceil(len(valid) / 2))
+        if debug:
+            print(f"    - {label}: {len(picture)}/{len(valid)} picture hits, "
+                  f"{passing_seconds:.2f}s passing, baseline {[baselines[b] for b in bars]}")
+        if enough or passing_seconds >= min_insert - 1e-6:
+            return True, bar_median
+        if len(valid) < 2 or len(valid) < len(hits):
+            return None, bar_median
+        return False, bar_median
+
+    def center_times(cluster):
+        return _pick_evenly_cropdetect([s["ts"] for s in cluster["body_members"]
+                            if s["crop"] == cluster["center"]], 8)
+
+    base_times = center_times(majority)
+    baselines = {}
     kept = [majority]
-    for cluster in body_clusters:
+    for cluster in body:
         if cluster is majority:
             continue
         cand = _parse_crop_string_cropdetect(cluster["center"])
-        if not cand:
+        bars = _expanding_bar_regions_cropdetect(maj, cand, video_w, video_h)
+        if not bars:
+            kept.append(cluster)
             continue
-        if not _crop_contained_in_cropdetect(cand, maj, margin=4):
-            expanding.append(cluster)
-        elif cluster["percentage"] >= significant_crop_threshold:
+        confirmed, cluster["bar_luma_median"] = check_bars(
+            cluster["body_members"], bars, cluster["center"], base_times, baselines
+        )
+        if confirmed is None:
+            print("Warning: Inconclusive bar luma, retaining expansion.")
+        if confirmed is False:
+            cluster["ignore_reason"] = "bar_luma"
+            noise.append(cluster)
+        else:
             kept.append(cluster)
 
-    if not expanding:
-        return kept
+    def confirm_single(sample, bar, cluster):
+        # Compare just this side against the cluster's own modal picture.
+        times = center_times(cluster)
+        if not times:
+            return False
+        confirmed, _ = check_bars([sample], [bar], sample["crop"], times, {})
+        return confirmed
 
-    all_maj_bars = _expanding_bar_regions_cropdetect(maj, None, video_w, video_h)
-    if not all_maj_bars:
-        return kept
-
-    base_times = _pick_evenly_cropdetect(majority.get("body_timestamps") or majority["timestamps"], 8)
-    baseline_hits = _run_bar_luma_cropdetect(
-        input_file, video_stream_idx, base_times, all_maj_bars, num_workers, accurate=False
-    )
-    baseline = _median_cropdetect([h["bar_luma"] for h in baseline_hits])
-    if baseline is None:
-        baseline = 0.0
-    threshold = max(8.0, baseline + bar_delta)
-
-    still_body = list(kept)
-    for cluster in expanding:
-        cand = _parse_crop_string_cropdetect(cluster["center"])
-        bars = _expanding_bar_regions_cropdetect(maj, cand, video_w, video_h) or all_maj_bars
-        raw_times = cluster.get("body_timestamps") or cluster["timestamps"]
-        check_times = _pick_evenly_cropdetect(raw_times, _CROPDETECT_MAX_BAR_LUMA_SAMPLES)
-        single_hit_probe = len(check_times) == 1
-        if single_hit_probe:
-            t0 = check_times[0]
-            probe_end = min(duration - 0.2, t0 + min_insert)
-            extra = [
-                round(t0 + (probe_end - t0) * frac, 3)
-                for frac in (0.4, 0.8)
-                if t0 + (probe_end - t0) * frac < duration - 0.2
-            ]
-            check_times = [t0] + extra
-
-        hits = _run_bar_luma_cropdetect(
-            input_file, video_stream_idx, check_times, bars, num_workers, accurate=single_hit_probe
-        )
-        valid_hits = [h for h in hits if h.get("bar_luma") is not None]
-        picture = [h for h in valid_hits if h["bar_luma"] >= threshold]
-        needed_picture = max(2, math.ceil(len(check_times) * 0.5)) if len(check_times) >= 2 else 1
-        if len(picture) >= needed_picture:
-            still_body.append(cluster)
-            if debug:
-                med = _median_cropdetect([h["bar_luma"] for h in valid_hits])
-                print(f"    - Expanding AR kept ({cluster['center']}, bar YAVG={med:.1f} vs {baseline:.1f})")
-    return still_body
+    for cluster in kept:
+        cluster["bounds"] = _cluster_bounds_cropdetect(cluster, min_insert, confirm_single)
+    return kept
 
 
-def _recommend_from_clusters_cropdetect(body_clusters, video_w, video_h, min_crop):
-    if not body_clusters:
+def _cluster_bounds_cropdetect(cluster, min_insert, confirm_single):
+    """Pool support independently for each edge, even when exact crops vary."""
+    def edges(rect):
+        x, y = rect["x"], rect["y"]
+        return x, y, x + rect["w"], y + rect["h"]
+
+    left, top, right, bottom = edges(_parse_crop_string_cropdetect(cluster["center"]))
+    hits = [{}, {}, {}, {}]
+    for sample in cluster["body_members"]:
+        x, y, r, b = edges(_parse_crop_string_cropdetect(sample["crop"]))
+        for side, delta in enumerate((left - x, top - y, r - right, b - bottom)):
+            if delta > 0:
+                hits[side][sample["ts"]] = (delta, sample)
+
+    w, h = right - left, bottom - top
+    expansion = [0, 0, 0, 0]
+    for side, samples in enumerate(hits):
+        if len(samples) >= 2:
+            if sum(s["dt"] for _, s in samples.values()) >= min_insert - 1e-6:
+                expansion[side] = max(delta for delta, _ in samples.values())
+        elif samples:
+            delta, sample = next(iter(samples.values()))
+            strips = ((delta, h, left - delta, top), (w, delta, left, top - delta),
+                      (delta, h, right, top), (w, delta, left, bottom))
+            if confirm_single(sample, strips[side], cluster):
+                expansion[side] = delta
+    dl, dt, dr, db = expansion
+    return {"x": left - dl, "y": top - dt, "w": w + dl + dr, "h": h + dt + db}
+
+
+def _recommend_from_clusters_cropdetect(body_clusters, video_w, video_h, min_crop, sar):
+    rects = [cluster["bounds"] for cluster in body_clusters]
+    box = _parse_crop_string_cropdetect(_calculate_bounding_box_cropdetect(rects))
+    if not box:
         return None, None, "none"
-    rects = [_parse_crop_string_cropdetect(c["center"]) for c in body_clusters]
-    raw = _calculate_bounding_box_cropdetect(rects)
-    if not raw:
+    # Align edges independently. Rounding just the size can clip the far edge.
+    x, y = box["x"] & ~1, box["y"] & ~1
+    right = (box["x"] + box["w"] + 1) & ~1
+    bottom = (box["y"] + box["h"] + 1) & ~1
+    if right > video_w or bottom > video_h:
+        # An odd-sized source touching the far edge has no safe mod2 crop.
         return None, None, "none"
-    parsed = _parse_crop_string_cropdetect(raw)
-    snapped, ar_label = _snap_to_known_ar_cropdetect(
-        parsed["w"], parsed["h"], parsed["x"], parsed["y"], video_w, video_h
-    )
-    if _is_full_frame_cropdetect(snapped, video_w, video_h):
-        return snapped, ar_label, "full"
-    if not _is_major_crop_cropdetect(snapped, video_w, video_h, min_crop):
-        return snapped, ar_label, "tiny"
-    kind = "single" if len(body_clusters) == 1 else "mixed"
-    return snapped, ar_label, kind
+    aligned = {"x": x, "y": y, "w": right - x, "h": bottom - y}
+    recommended = _crop_to_string_cropdetect(aligned)
+    label = _aspect_label_cropdetect(aligned, sar)
+    if _is_full_frame_cropdetect(recommended, video_w, video_h):
+        kind = "full"
+    elif not _is_major_crop_cropdetect(recommended, video_w, video_h, min_crop):
+        kind = "tiny"
+    else:
+        kind = "single" if len(body_clusters) == 1 else "mixed"
+    return recommended, label, kind
+
+
+def _resolve_scan_mode_cropdetect(scan_mode, interval, duration, codec_name, file_size):
+    """Choose between fast keyframe scanning and fast keyframe seeking."""
+    if interval is not None:
+        return "seek", float(interval), "explicit --interval"
+    if scan_mode == "keyframes":
+        return "keyframes", None, "explicit --scan keyframes"
+    if scan_mode == "seek":
+        eff = round(max(2.0, min(10.0, duration / _CROPDETECT_TARGET_AUTO_SEEKS)), 2)
+        return "seek", eff, "explicit --scan seek"
+
+    # Auto mode
+    if codec_name and codec_name.lower() in _CROPDETECT_INTRA_ONLY_CODECS:
+        eff = round(max(2.0, min(10.0, duration / _CROPDETECT_TARGET_AUTO_SEEKS)), 2)
+        return "seek", eff, f"intra-only codec ({codec_name})"
+    if file_size > _CROPDETECT_AUTO_KEYFRAME_MAX_BYTES:
+        eff = round(max(2.0, min(10.0, duration / _CROPDETECT_TARGET_AUTO_SEEKS)), 2)
+        size_gb = file_size / (1024 ** 3)
+        return "seek", eff, f"large file ({size_gb:.1f} GiB > 20 GiB)"
+    return "keyframes", None, "auto (keyframe scan)"
+
+
+def _collect_samples_cropdetect(input_file, duration, video_stream_idx, num_workers, scan_mode,
+                    effective_interval, min_insert, verify):
+    accurate = duration <= 15
+    if scan_mode == "keyframes":
+        samples = _run_keyframe_scan_cropdetect(input_file, duration, video_stream_idx, num_workers)
+        if len(samples) >= 5 and not accurate:
+            return _attach_sample_durations_cropdetect(samples, duration)
+        print("Using accurate interior seeks for short or sparse video.")
+        effective_interval = max(2.0, min(10.0, duration / _CROPDETECT_TARGET_AUTO_SEEKS))
+        accurate = True
+
+    step = effective_interval
+    if accurate:
+        step = min(step, min_insert / 2, duration / 4)
+    times = _sample_times_cropdetect(duration, step)
+    samples = _unique_samples_cropdetect(_run_seek_samples_cropdetect(
+        input_file, times, video_stream_idx, num_workers, "Seek grid", accurate=accurate
+    ))
+    if not samples:
+        raise RuntimeError("No video frames decoded on the seek grid")
+    if not accurate and (verify or len(samples) == 1):
+        # Fill actual gaps, including repeated seeks to a single long-GOP frame.
+        gap_times = []
+        stamps = [s["ts"] for s in samples] + [duration]
+        spacing = min_insert / 2
+        for start, end in zip(stamps, stamps[1:]):
+            t = start + spacing
+            while t < min(end - 0.001, duration - 0.2):
+                gap_times.append(round(t, 3))
+                t += spacing
+        if gap_times:
+            samples.extend(_run_seek_samples_cropdetect(
+                input_file, gap_times, video_stream_idx, num_workers, "Accurate gap fill", accurate=True
+            ))
+    samples = _attach_sample_durations_cropdetect(samples, duration)
+    if verify:
+        # A short last gap before a keyframe can undercount an insert. Check
+        # whether a run could have started one minimum duration before its end.
+        boundary_times = []
+        first = 0
+        for i, sample in enumerate(samples):
+            if i + 1 < len(samples) and samples[i + 1]["crop"] == sample["crop"]:
+                continue
+            t = sample["ts"] + sample["dt"] - min_insert
+            if (sample["crop"] and first > 0 and i > first
+                    and samples[first - 1]["ts"] + 0.001 < t < samples[first]["ts"] - 0.001):
+                boundary_times.append(round(t, 3))
+            first = i + 1
+        if boundary_times:
+            samples.extend(_run_seek_samples_cropdetect(
+                input_file, boundary_times, video_stream_idx, num_workers,
+                "Accurate insert boundaries", accurate=True,
+            ))
+            samples = _attach_sample_durations_cropdetect(samples, duration)
+    return samples
 
 
 def _analyze_video_cropdetect(
-    input_file,
-    duration,
-    width,
-    height,
-    video_stream_idx,
-    codec_name,
-    file_size,
-    num_workers,
-    significant_crop_threshold,
-    min_crop,
-    debug=False,
+    input_file, duration, width, height, video_stream_idx, num_workers,
+    significant_crop_threshold, min_crop, scan_mode, effective_interval,
+    edge_frac, luma_min, min_insert, bar_delta, verify, debug=False, sar=1.0,
 ):
-    use_seek = (
-        (codec_name and codec_name.lower() in _CROPDETECT_INTRA_ONLY_CODECS)
-        or file_size > _CROPDETECT_AUTO_KEYFRAME_MAX_BYTES
-    )
-    if use_seek:
-        effective_interval = round(max(2.0, min(10.0, duration / _CROPDETECT_TARGET_AUTO_SEEKS)), 2)
-        print(f"    - Autocrop scan: seek every {effective_interval}s across {num_workers} worker(s)...")
-        times = _sample_times_cropdetect(duration, effective_interval, offset=0.0)
-        samples = _run_seek_samples_cropdetect(input_file, times, video_stream_idx, num_workers)
-        scan_mode = "seek"
-    else:
-        print(f"    - Autocrop scan: keyframes across {num_workers} worker(s)...")
-        samples = _run_keyframe_scan_cropdetect(input_file, duration, video_stream_idx, num_workers)
-        scan_mode = "keyframes"
-        effective_interval = None
-        if len(samples) < 5 and duration > 10:
-            effective_interval = round(max(2.0, min(10.0, duration / _CROPDETECT_TARGET_AUTO_SEEKS)), 2)
-            times = _sample_times_cropdetect(duration, effective_interval, offset=0.0)
-            samples = _run_seek_samples_cropdetect(input_file, times, video_stream_idx, num_workers)
-            scan_mode = "seek"
-
-    _attach_sample_durations_cropdetect(
-        samples, duration, fixed_interval=effective_interval if scan_mode == "seek" else None
-    )
-
-    def usable(sample):
-        if not sample.get("crop"):
-            return False
-        luma = sample.get("luma")
-        return True if luma is None else luma >= _CROPDETECT_LUMA_MIN
-
-    valid = [s for s in samples if usable(s)]
-    if not valid:
+    if duration < 15:
+        edge_frac = 0.0
+    usable_body_duration = duration * (1 - 2 * edge_frac)
+    min_insert = min(min_insert, max(1.0, usable_body_duration * 0.5))
+    print(f"Edge ignore: first/last {edge_frac * 100:.1f}%, minimum insert: {min_insert:g}s")
+    samples = _collect_samples_cropdetect(input_file, duration, video_stream_idx, num_workers,
+                              scan_mode, effective_interval, min_insert, verify)
+    bright_body = [s for s in samples if s["crop"] and s["luma"] >= luma_min
+                   and not _is_edge_timestamp_cropdetect(s["ts"], duration, edge_frac)]
+    if not bright_body:
+        if all(s["luma"] < luma_min for s in samples):
+            print("All samples too dark to determine a safe crop.")
+        else:
+            print("No usable bright samples in the body. Skipping crop.")
         return None
 
-    def decide(valid_samples, cur_interval):
-        clusters = _cluster_samples_cropdetect(valid_samples)
-        body = _classify_clusters_cropdetect(
-            clusters,
-            duration,
-            _CROPDETECT_EDGE_FRAC,
-            significant_crop_threshold,
-            _CROPDETECT_MIN_INSERT,
-            seek_interval=cur_interval,
-        )
-        body = _verify_expanding_clusters_cropdetect(
-            body,
-            input_file,
-            video_stream_idx,
-            width,
-            height,
-            duration,
-            num_workers,
-            _CROPDETECT_BAR_DELTA,
-            _CROPDETECT_MIN_INSERT,
-            significant_crop_threshold,
-            debug=debug,
-        )
-        return _recommend_from_clusters_cropdetect(body, width, height, min_crop)
+    majority_crop = _cluster_samples_cropdetect(bright_body)[0]["center"]
+    maj = _parse_crop_string_cropdetect(majority_crop)
 
-    cur_interval = effective_interval if scan_mode == "seek" else None
-    snapped, ar_label, kind = decide(valid, cur_interval)
-
-    if (
-        scan_mode == "seek"
-        and kind in ("single", "mixed")
-        and effective_interval is not None
-        and effective_interval > max(1.0, _CROPDETECT_MIN_INSERT / 2.0)
-    ):
-        already = {round(s["ts"], 3) for s in samples}
-        gap_times = [
-            t for t in _sample_times_cropdetect(duration, effective_interval, offset=effective_interval / 2.0)
-            if round(t, 3) not in already
+    def group_samples(samples):
+        bright = [s for s in samples if s["crop"] and s["luma"] >= luma_min]
+        dark_expansions = [
+            s for s in samples if s["crop"] and s["luma"] < luma_min
+            and not _crop_contained_in_cropdetect(_parse_crop_string_cropdetect(s["crop"]), maj, margin=0)
         ]
-        if gap_times:
-            extra = _run_seek_samples_cropdetect(input_file, gap_times, video_stream_idx, num_workers)
-            extra_valid = [s for s in extra if usable(s)]
-            if extra_valid:
-                valid = _attach_sample_durations_cropdetect(
-                    valid + extra_valid, duration, fixed_interval=effective_interval / 2.0
-                )
-                snapped, ar_label, kind = decide(valid, effective_interval / 2.0)
+        clusters = _cluster_samples_cropdetect(bright + dark_expansions, first_center=majority_crop)
+        body, edge_only, noise = _classify_clusters_cropdetect(
+            clusters, duration, edge_frac, min_insert, majority_crop
+        )
+        return clusters, body, edge_only, noise
 
-    if kind in ("single", "mixed") and snapped:
+    clusters, body, edge_only, noise = group_samples(samples)
+    if scan_mode == "keyframes" and verify:
+        times = _insert_boundary_times_cropdetect(body + noise, samples, maj, min_insert, duration, edge_frac)
+        if times:
+            probes = _run_seek_samples_cropdetect(input_file, times, video_stream_idx, num_workers,
+                                      "Accurate insert boundaries", accurate=True)
+            samples = _attach_sample_durations_cropdetect(samples + probes, duration)
+            clusters, body, edge_only, noise = group_samples(samples)
+    if debug:
+        bright_count = sum(1 for s in samples if s["crop"] and s["luma"] >= luma_min)
+        dark_count = sum(c["count"] for c in clusters) - bright_count
+        print(f"{len(samples)} distinct samples, {bright_count} bright, "
+              f"{dark_count} dark expansions, majority {majority_crop}")
+        for cluster in clusters[:15]:
+            print(f"  - {cluster['center']}  n={cluster['count']}")
+    body = _verify_expanding_clusters_cropdetect(
+        body, noise, majority_crop, input_file, video_stream_idx, width, height,
+        duration, num_workers, bar_delta, min_insert, debug=debug,
+    )
+    recommended, ar_label, kind = _recommend_from_clusters_cropdetect(
+        body, width, height, min_crop, sar
+    )
+    # Reporting thresholds must never change the geometry calculated above.
+    reported = [c for c in body if c["center"] == majority_crop
+                or c["percentage"] >= significant_crop_threshold
+                or not _crop_contained_in_cropdetect(c["bounds"], maj, margin=0)]
+    if kind == "mixed" and len(reported) == 1:
+        kind = "single"
+    if kind in ("single", "mixed"):
         if debug and ar_label:
-            print(f"    - Autocrop snapped to '{ar_label}' ({kind})")
-        return snapped
+            print(f"    - Autocrop display aspect ratio near '{ar_label}' ({kind})")
+        return recommended
+    if kind == "full":
+        print("    - No black bars detected." if len(reported) == 1 else
+              "    - Mixed aspect ratios need the full frame.")
+    elif kind == "tiny":
+        print(f"    - Autocrop below minimum of {min_crop}px.")
+    else:
+        print("    - No safe autocrop in the body of the video.")
     return None
 
 
-def detect_autocrop_filter(input_file, significant_crop_threshold=5.0, min_crop=10, debug=False):
-    if not _check_prerequisites_cropdetect():
-        return None
+def _video_duration_cropdetect(stream, container):
+    """Prefer video timing, including Matroska's HH:MM:SS.fraction tag."""
+    def seconds(value):
+        try:
+            value = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return value if math.isfinite(value) and value > 0 else None
+
+    limit = seconds(container.get("duration"))
+    duration = seconds(stream.get("duration"))
+    if duration is None:
+        tag = str(stream.get("tags", {}).get("DURATION", ""))
+        match = re.fullmatch(r"(\d+):([0-5]\d):([0-5]\d(?:\.\d+)?)", tag.strip())
+        if match:
+            hours, minutes, secs = map(float, match.groups())
+            duration = seconds(hours * 3600 + minutes * 60 + secs)
+    if duration is None and limit is None:
+        raise ValueError("Invalid or missing video and container duration")
+    return min(duration, limit) if duration and limit else duration or limit
+
+
+def _probe_video_cropdetect(input_file):
+    result = _run_analysis_command_cropdetect([
+        "ffprobe", "-v", "error", "-select_streams", "V",
+        "-show_entries", "format=duration:stream=index,codec_name,width,height,pix_fmt,"
+        "duration,sample_aspect_ratio:stream_tags=DURATION:stream_disposition=attached_pic:"
+        "stream_side_data=rotation",
+        "-of", "json", input_file,
+    ], 30)
     try:
-        probe_duration_args = [
-            "ffprobe", "-v", "error", "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            input_file,
-        ]
-        duration_str = subprocess.check_output(probe_duration_args, stderr=subprocess.STDOUT, text=True)
-        duration = float(duration_str.strip())
-        if not math.isfinite(duration) or duration <= 0:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid ffprobe JSON: {exc}. {result.stderr.strip()[-500:]}") from exc
+    streams = [s for s in data.get("streams", [])
+               if not s.get("disposition", {}).get("attached_pic")]
+    if not streams:
+        raise ValueError("No video stream other than cover art")
+    stream = streams[0]
+    duration = _video_duration_cropdetect(stream, data.get("format", {}))
+    width, height = int(stream.get("width") or 0), int(stream.get("height") or 0)
+    if min(width, height) <= 0 or stream.get("index") is None:
+        raise ValueError("Missing video dimensions or stream index")
+    try:
+        num, den = map(int, (stream.get("sample_aspect_ratio") or "").split(":"))
+        sar = num / den if min(num, den) > 0 else 1.0
+    except ValueError:
+        sar = 1.0
+    rotation = next((float(d["rotation"]) for d in stream.get("side_data_list", [])
+                     if "rotation" in d), 0.0)
+    if abs(rotation) % 180 == 90:
+        width, height, sar = height, width, 1 / sar
+    return (duration, width, height, int(stream["index"]), stream.get("codec_name", ""),
+            stream.get("pix_fmt", "unknown"), os.path.getsize(input_file), sar, rotation)
+
+
+def detect_autocrop_filter(
+    input_file, significant_crop_threshold=5.0, min_crop=10, debug=False,
+    reserved_threads=AV1AN_RESERVED_THREADS,
+):
+    try:
+        input_file = os.path.abspath(input_file)
+        for tool in ("ffmpeg", "ffprobe"):
+            if not shutil.which(tool):
+                raise RuntimeError(f"{tool} not found in PATH")
+        duration, width, height, index, codec, _, size, sar, rotation = _probe_video_cropdetect(input_file)
+        if rotation:
+            print(f"    - Warning: Skipping autocrop for {rotation:g}° rotation. "
+                  "FFmpeg and VapourSynth may use different orientations.")
             return None
-        probe_res_args = [
-            "ffprobe", "-v", "error",
-            "-select_streams", "v",
-            "-show_entries", "stream=index,codec_name,width,height,disposition",
-            "-of", "json",
-            input_file,
-        ]
-        probe_output = subprocess.check_output(probe_res_args, stderr=subprocess.STDOUT, text=True)
-        streams_data = json.loads(probe_output)
-        video_stream = None
-        for stream in streams_data.get("streams", []):
-            if stream.get("disposition", {}).get("attached_pic", 0) == 0:
-                video_stream = stream
-                break
-        if not video_stream or "width" not in video_stream or "height" not in video_stream:
-            return None
-        width = int(video_stream["width"])
-        height = int(video_stream["height"])
-        stream_idx = int(video_stream.get("index", 0))
-        codec_name = video_stream.get("codec_name", "")
-        file_size = os.path.getsize(input_file)
-    except Exception:
+        mode, interval, reason = _resolve_scan_mode_cropdetect("auto", None, duration, codec, size)
+        workers = max(1, (_available_cpus_cropdetect() - max(0, reserved_threads)) // 2)
+        print(f"    - Autocrop scan: {mode} ({reason}), {workers} worker(s)")
+        return _analyze_video_cropdetect(
+            input_file, duration, width, height, index, workers,
+            significant_crop_threshold, min_crop, mode, interval, _CROPDETECT_EDGE_FRAC,
+            _CROPDETECT_LUMA_MIN, _CROPDETECT_MIN_INSERT, _CROPDETECT_BAR_DELTA,
+            verify=True, debug=debug, sar=sar,
+        )
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"    - Warning: Autocrop analysis failed: {exc}. Skipping crop.")
         return None
-    return _analyze_video_cropdetect(
-        input_file,
-        duration,
-        width,
-        height,
-        stream_idx,
-        codec_name,
-        file_size,
-        max(1, (os.cpu_count() or 2) // 2),
-        significant_crop_threshold,
-        min_crop,
-        debug,
-    )
+
+
+def _validated_prep_crop_cropdetect(prep_file, crop_filter):
+    """FFMS2 decodes the intermediate, whose geometry can differ from the source."""
+    try:
+        crop = _parse_crop_string_cropdetect(crop_filter)
+        if not crop or any(v < 0 or v % 2 for v in crop.values()) or min(crop["w"], crop["h"]) <= 0:
+            raise ValueError(f"Invalid 4:2:0 crop {crop_filter}")
+        _, width, height, _, _, _, _, _, rotation = _probe_video_cropdetect(os.path.abspath(prep_file))
+        if rotation:
+            raise ValueError(f"Intermediate has {rotation:g}° rotation")
+        if crop["x"] + crop["w"] > width or crop["y"] + crop["h"] > height:
+            raise ValueError(f"{crop_filter} exceeds intermediate dimensions {width}x{height}")
+        return crop["w"], crop["h"], crop["x"], crop["y"]
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"    - Warning: Skipping unsafe autocrop: {exc}")
+        return None
 
 
 def convert_video(
@@ -4322,9 +4480,9 @@ def convert_video(
         f"clip = core.ffms2.Source(source=r'''{prep_full_path}''')",
     ]
     if autocrop_filter:
-        crop_match = re.match(r"crop=(\d+):(\d+):(\d+):(\d+)", autocrop_filter)
-        if crop_match:
-            cw, ch, cx, cy = crop_match.groups()
+        crop = _validated_prep_crop_cropdetect(prep_file, autocrop_filter)
+        if crop:
+            cw, ch, cx, cy = crop
             vpy_lines.append(
                 f"clip = core.std.CropAbs(clip, width={cw}, height={ch}, left={cx}, top={cy})"
             )
@@ -4597,11 +4755,11 @@ def main(
             autocrop_filter = None
             if autocrop:
                 print("--- Running autocrop detection ---")
-                autocrop_filter = detect_autocrop_filter(str(file_path.resolve()))
+                autocrop_filter = detect_autocrop_filter(
+                    str(file_path.resolve()), reserved_threads=reserved_threads
+                )
                 if autocrop_filter:
                     print(f"    - Autocrop filter detected: {autocrop_filter}")
-                else:
-                    print("    - No crop needed or detected.")
 
             encoded_video_file, extra_temps = convert_video(
                 file_path,
