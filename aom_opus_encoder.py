@@ -657,7 +657,13 @@ def run_cmd(cmd, capture_output=False, check=True):
 
 def run_ffmpeg_logged(args):
     """Run ffmpeg so -stats is teed to console and log as it happens."""
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=0,
+    )
     try:
         while True:
             chunk = proc.stdout.read(256)
@@ -1090,7 +1096,7 @@ def create_ffmpeg_intermediate(source_file, output_file, track):
     fps = video_fps(track, source_file)
     print(f"    - Creating ffmpeg intermediate: {label} (forced CFR)")
     ffmpeg_args = [
-        "ffmpeg", "-hide_banner", "-v", "error", "-stats", "-y",
+        "ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-stats", "-y",
         "-fflags", "+genpts",
         "-i", str(source_file),
         "-map", "0:v:0",
@@ -1814,7 +1820,8 @@ def _run_ffmpeg_analysis(ffmpeg_args, label, duration_sec=None):
     progress = _AudioProgress(label, duration_sec=duration_sec)
     stats_args = ["-stats", "-stats_period", "0.25"] if progress.tty else ["-nostats"]
     ff_proc = subprocess.Popen(
-        ["ffmpeg", "-hide_banner", "-v", "info", *stats_args, *ffmpeg_args],
+        ["ffmpeg", "-hide_banner", "-nostdin", "-v", "info", *stats_args, *ffmpeg_args],
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         bufsize=0,
@@ -2086,6 +2093,7 @@ def _pipe_ffmpeg_to_opusenc(ffmpeg_cmd, opusenc_cmd, duration_sec=None):
     progress = _AudioProgress("Opus", duration_sec=duration_sec)
     ff_proc = subprocess.Popen(
         ffmpeg_cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=0,
@@ -2304,7 +2312,7 @@ def convert_audio_track(
 
     stats_args = ["-stats", "-stats_period", "0.25"] if tty_stream() else ["-nostats"]
     ffmpeg_cmd = [
-        "ffmpeg", "-hide_banner",
+        "ffmpeg", "-hide_banner", "-nostdin",
         "-v", "warning",
         *stats_args,
         "-drc_scale", "0",
@@ -3661,7 +3669,7 @@ def _run_analysis_command_cropdetect(args, timeout, stop_event=None):
     if stop_event is not None and stop_event.is_set():
         raise RuntimeError("Analysis cancelled")
     with subprocess.Popen(
-        args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace",
     ) as proc:
         deadline = time.monotonic() + timeout
